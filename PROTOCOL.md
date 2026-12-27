@@ -135,6 +135,10 @@ session. A gap, or another `epoch`, means: open again.
 - `{"type":"mode","mode"}`
 
 `{"event":{"type":"sessions"}}` without a session says that the list changed.
+`{"event":{"type":"power","power":Power|null}}` without a session tells the
+battery, soon after `hello` and when it changed. `Power` is
+`{"percent":0-100,"plugged":bool}`, or null for a Mac without a battery. The Mac
+looks every 30 seconds while a phone is connected.
 
 `Item` has `id`, `kind`, and by kind:
 
