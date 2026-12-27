@@ -109,13 +109,15 @@ person to check.
 | `session.abort` | `{"session"}` | `{}` |
 | `models.list` | `{"session"}` | `{"models":[{"provider","id","name"}],"current":{"provider","id"}}` |
 | `session.model` | `{"session","provider","id"}` | `{}`; `busy` while a turn runs |
+| `session.mode` | `{"session","mode":"auto"\|"confirm","verified":bool}` | `{}`; `auto` needs `verified: true` |
 | `approval.answer` | `{"session","approval","decision":"allow_once"\|"allow_session"\|"deny","verified":bool}` | `{}`; `not_found` when it was already answered |
 | `session.diff` | `{"session"}` | `{"diff":"<unified diff>","truncated":bool}` of the working folder |
 
 `Session` is `{"id","title","folder","folder_name","updated_at":ms,"state":"idle"|"running"|"waiting","in_terminal":bool}`.
 
 `session.open` subscribes to one session and answers
-`{"session":Session,"epoch","seq","reset":bool,"items":[Item],"events":[Event],"approvals":[Approval],"model":{"provider","id"}|null}`.
+`{"session":Session,"epoch","seq","reset":bool,"items":[Item],"events":[Event],"approvals":[Approval],"model":{"provider","id"}|null,"mode":"auto"|"confirm"}`.
+An older Mac sends no `mode`; it always confirms.
 With `reset: true`, replace everything with `items`. With `reset: false`, `items`
 is empty and `events` continues after `after`. Only the opened session sends
 events. Opening another session closes the first. `epoch` is a string.
@@ -130,6 +132,7 @@ session. A gap, or another `epoch`, means: open again.
 - `{"type":"approval","approval":Approval}`
 - `{"type":"approval_done","id","decision":"allowed"|"denied"|"expired","by":"phone"|"terminal"|"system"}`
 - `{"type":"model","provider","id"}`
+- `{"type":"mode","mode"}`
 
 `{"event":{"type":"sessions"}}` without a session says that the list changed.
 
@@ -153,6 +156,12 @@ extension's command runs its own code, which no approval covers. Paths and
 `/skill:` are ordinary messages.
 
 ## Approval
+
+A session is in the mode `auto` until the phone chooses `confirm`. In `auto`,
+tools run without a question, as they do for a turn typed on the Mac. The phone
+must verify its owner before it shows a Mac or chooses `auto`. A question that is
+open when the mode changes still needs its answer. The rest of this section is
+about `confirm`.
 
 The phone may enable an allow button only after the person could see all of
 `detail` and `diff`, and sends `verified: true` only after Face ID, Touch ID or
@@ -196,11 +205,13 @@ only after the person saw what it does.
   `pi --mode rpc --acp-permissions`. It ends 10 seconds after its last use, or
   at once when a terminal wants the session. While it works, the session file
   is locked and the terminal cannot open it.
-- `remote/asks/` has one file for each session in which tools must ask. It is
-  written before pi-rs hears what the phone said. A `before_tool` hook reads it.
-  An `input` hook removes it when the person at the Mac starts a turn and
-  nothing of the phone can still be waiting. If the file or the session cannot
-  be read, tools ask. Without a terminal to ask in, they are refused.
+- `remote/asks/` has a `.confirm` file for each session in the mode `confirm`,
+  and a `.json` file for each session in which the phone spoke. Tools ask when
+  both exist. The second is written in either mode, before pi-rs hears what the
+  phone said. A `before_tool` hook reads them. An `input` hook removes the second
+  when the person at the Mac starts a turn and nothing of the phone can still be
+  waiting. If a file or the session cannot be read, tools ask. Without a terminal
+  to ask in, they are refused.
 - Hooks run in the order in which extensions are loaded. An extension that
   rewrites tool calls belongs before this one, or it changes what was allowed.
 - The hook that asks belongs to this extension. Opening a session with

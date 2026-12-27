@@ -617,7 +617,9 @@ impl Hub {
             matches!(live.driver, Driver::Terminal(_))
                 && (live.path == path || live.path.canonicalize().is_ok_and(|real| real == path))
         });
-        let allowed = live.is_some_and(|live| live.covers(&request));
+        let allowed = live.is_some_and(|live| {
+            live.covers(&request, Gate::new(&self.directory, &live.path).confirms())
+        });
         if let (false, Some(live), Some(title)) = (allowed, live, value["title"].as_str()) {
             if self.announced.len() >= REMEMBERED {
                 self.announced.clear();
@@ -1130,6 +1132,7 @@ impl Hub {
                 | "session.prompt"
                 | "session.abort"
                 | "session.model"
+                | "session.mode"
                 | "approval.answer"
         ) {
             let replies = self.replies.entry(phone.to_owned()).or_default();
@@ -1245,6 +1248,7 @@ impl Hub {
             "session.abort" => Some(self.abort(&session)),
             "models.list" => self.models(phone, id, &session),
             "session.model" => self.select_model(phone, id, &session, params),
+            "session.mode" => Some(self.select_mode(&session, params)),
             "approval.answer" => Some(self.decide(phone, &session, params)),
             "session.diff" => {
                 let folder = match self.live(&session) {
@@ -1309,8 +1313,10 @@ impl Hub {
 
     fn open(&mut self, peer: u32, id: &str, params: &Value) -> Answer {
         let (epoch, after) = (params["epoch"].as_str(), params["after"].as_u64());
+        let directory = self.directory.clone();
         let live = self.live(id)?;
         live.transcript.flush();
+        let mode = mode(Gate::new(&directory, &live.path).confirms());
         let continued = epoch
             .zip(after)
             .and_then(|(epoch, after)| live.transcript.since(epoch, after));
@@ -1322,7 +1328,7 @@ impl Hub {
             .collect();
         let answer = json!({
             "session":live.summary(),"epoch":live.transcript.epoch(),"seq":live.transcript.seq(),
-            "reset":reset,
+            "reset":reset,"mode":mode,
             "items":if reset { live.transcript.snapshot() } else { Vec::new() },
             "events":events,
             "approvals":live.asked.values().map(|asked| asked.shown.clone()).collect::<Vec<_>>(),
@@ -1554,7 +1560,7 @@ impl Hub {
         }
         let live = self.sessions.get_mut(session)?;
         let steer = matches!(live.driver, Driver::Terminal(_)).then_some(text);
-        // Before pi-rs hears it: from now on, tools ask in this session.
+        // Before pi-rs hears it: from now on, tools ask here if they should.
         if !live.path.as_os_str().is_empty()
             && let Err(error) = Gate::new(&self.directory, &live.path).phone_speaks(steer)
         {
@@ -1654,6 +1660,28 @@ impl Hub {
             ),
         }
         None
+    }
+
+    /// Whether tools ask the phone from now on. A question that is already open
+    /// still needs its answer.
+    fn select_mode(&mut self, session: &str, params: &Value) -> Answer {
+        let confirms = match params["mode"].as_str() {
+            Some("confirm") => true,
+            // As much as allowing each of the coming calls.
+            Some("auto") if params["verified"] == true => false,
+            _ => return Err(("invalid", "this mode cannot be chosen".into())),
+        };
+        let directory = self.directory.clone();
+        let live = self.live(session)?;
+        if live.path.as_os_str().is_empty() {
+            return Err(("busy", "this session is still starting".into()));
+        }
+        Gate::new(&directory, &live.path)
+            .set_confirms(confirms)
+            .map_err(|error| ("failed", error.to_string()))?;
+        live.transcript
+            .emit(json!({"type":"mode","mode":mode(confirms)}));
+        Ok(json!({}))
     }
 
     fn decide(&mut self, phone: &str, session: &str, params: &Value) -> Answer {
@@ -1901,7 +1929,8 @@ impl Hub {
                     && matches!(live.driver, Driver::Child(_)) =>
             {
                 let message = value["message"].as_str().unwrap_or_default().to_owned();
-                if let Some(allowed) = live.ask(value["id"].clone(), &message) {
+                let confirms = Gate::new(&self.directory, &live.path).confirms();
+                if let Some(allowed) = live.ask(value["id"].clone(), &message, confirms) {
                     self.respond(id, &value["id"], allowed);
                 }
             }
@@ -1912,7 +1941,11 @@ impl Hub {
                     .and_then(|title| self.announced.remove(title))
                     .filter(|(session, _)| session == id);
                 if let Some((_, request)) = known
-                    && let Some(allowed) = live.ask(value["id"].clone(), &request)
+                    && let Some(allowed) = live.ask(
+                        value["id"].clone(),
+                        &request,
+                        Gate::new(&self.directory, &live.path).confirms(),
+                    )
                 {
                     self.respond(id, &value["id"], allowed);
                 }
@@ -2126,6 +2159,10 @@ pub(crate) fn model_list(data: &Value, current: Option<(String, String)>) -> Val
         "models":models,
         "current":current.map(|(provider, id)| json!({"provider":provider,"id":id}))
     })
+}
+
+fn mode(confirms: bool) -> &'static str {
+    if confirms { "confirm" } else { "auto" }
 }
 
 fn message_text(params: &Value) -> Option<&str> {
@@ -2345,7 +2382,7 @@ mod tests {
                 notices: Notices::default(),
             };
             let request = json!({"toolName":tool,"args":{"command":"make"}}).to_string();
-            assert_eq!(live.ask(json!("d"), &request), None);
+            assert_eq!(live.ask(json!("d"), &request, true), None);
             let approval = live.asked.keys().next().unwrap().clone();
             self.hub.sessions.insert("s".into(), live);
             (approval, terminal)
@@ -2540,7 +2577,23 @@ mod tests {
         (live.id, live.path) = (id.clone(), path.clone());
         world.hub.sessions.insert(id.clone(), live);
         let gate = Gate::new(&world.hub.directory, &path);
-        assert!(!gate.asks());
+        let select = |request: &str, mode: &str, verified: bool| json!({"id":request,"method":"session.mode","params":{"session":id,"mode":mode,"verified":verified}});
+        world
+            .hub
+            .request(1, &owner.key, &select("m1", "confirm", false));
+        assert!(gate.confirms() && !gate.asks());
+        // Leaving it takes the owner of the phone.
+        world
+            .hub
+            .request(1, &owner.key, &select("m2", "auto", false));
+        assert!(gate.confirms());
+        world
+            .hub
+            .request(1, &owner.key, &select("m3", "auto", true));
+        assert!(!gate.confirms());
+        world
+            .hub
+            .request(1, &owner.key, &select("m4", "confirm", true));
         let prompt = |request: &str| json!({"id":request,"method":"session.prompt","params":{"session":id,"text":"hi"}});
         world.hub.request(1, &owner.key, &prompt("a"));
         assert_eq!(world.answers(&owner, "a"), None);
@@ -2582,11 +2635,16 @@ mod tests {
         };
         world.hub.local(1, &dialog("t"));
         assert!(world.hub.sessions["s"].asked.is_empty());
-        world.hub.local(
-            2,
-            &json!({"type":"ask","path":"/s.jsonl","title":"t",
-            "request":{"toolName":"bash","args":{"command":"make"}}}),
-        );
+        let ask = json!({"type":"ask","path":"/s.jsonl","title":"t",
+            "request":{"toolName":"bash","args":{"command":"make"}}});
+        world.hub.local(2, &ask);
+        assert_eq!(hook.try_recv().unwrap()["allowed"], true);
+        world.hub.local(1, &dialog("t"));
+        assert!(world.hub.sessions["s"].asked.is_empty());
+        Gate::new(&world.hub.directory, Path::new("/s.jsonl"))
+            .set_confirms(true)
+            .unwrap();
+        world.hub.local(2, &ask);
         assert_eq!(hook.try_recv().unwrap()["allowed"], false);
         world.hub.local(1, &dialog("other"));
         assert!(world.hub.sessions["s"].asked.is_empty());
