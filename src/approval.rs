@@ -12,11 +12,15 @@ pub(crate) fn changes_files(tool: &str) -> bool {
     FILE_CHANGE_TOOLS.contains(&tool)
 }
 
-/// Whether a tool that already needs permission may skip the question.
-/// Only file changes can be allowed for a whole session: the next `bash` call
-/// is a different command.
-pub(crate) fn allowed_for_session(file_change: bool, session_allows_changes: bool) -> bool {
-    file_change && session_allows_changes
+/// Whether a tool that changes something may skip the question. It always may
+/// unless the person chose to confirm. Then only file changes can be allowed for
+/// a whole session: the next `bash` call is a different command.
+pub(crate) fn runs_unasked(
+    confirms: bool,
+    file_change: bool,
+    session_allows_changes: bool,
+) -> bool {
+    !confirms || (file_change && session_allows_changes)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,11 +87,13 @@ mod tests {
     #[test]
     fn only_file_changes_are_allowed_for_a_session() {
         for tool in ["bash", "mcp__x__y", "write_todo", "powershell"] {
-            assert!(!allowed_for_session(changes_files(tool), true), "{tool}");
+            assert!(!runs_unasked(true, changes_files(tool), true), "{tool}");
+            assert!(runs_unasked(false, changes_files(tool), false), "{tool}");
         }
         for tool in ["edit", "write"] {
-            assert!(allowed_for_session(changes_files(tool), true));
-            assert!(!allowed_for_session(changes_files(tool), false));
+            assert!(runs_unasked(true, changes_files(tool), true));
+            assert!(!runs_unasked(true, changes_files(tool), false));
+            assert!(runs_unasked(false, changes_files(tool), false));
         }
     }
 }

@@ -119,24 +119,25 @@ impl Live {
                 .is_some_and(|path| inside(&self.folder, path))
     }
 
-    /// Whether the phone allowed this kind of call for the session.
-    pub fn covers(&self, message: &str) -> bool {
+    /// Whether this call runs without a question.
+    pub fn covers(&self, message: &str, confirms: bool) -> bool {
         serde_json::from_str::<Value>(message).is_ok_and(|request| {
             let tool = request["toolName"].as_str().unwrap_or_default();
             let file_change = self.changes_only_a_file(tool, &request["args"]);
-            approval::allowed_for_session(file_change, self.allows_changes)
+            approval::runs_unasked(confirms, file_change, self.allows_changes)
         })
     }
 
     /// Record a permission dialog. Returns the answer when none is needed.
-    pub fn ask(&mut self, dialog: Value, message: &str) -> Option<bool> {
+    /// `confirms` is whether the person chose to confirm in this session.
+    pub fn ask(&mut self, dialog: Value, message: &str, confirms: bool) -> Option<bool> {
         let Ok(request) = serde_json::from_str::<Value>(message) else {
             return Some(false);
         };
         let tool = request["toolName"].as_str().unwrap_or("tool").to_owned();
         let args = &request["args"];
         let file_change = self.changes_only_a_file(&tool, args);
-        if approval::allowed_for_session(file_change, self.allows_changes) {
+        if approval::runs_unasked(confirms, file_change, self.allows_changes) {
             return Some(true);
         }
         let complete = !(args.as_object().is_some_and(|fields| fields.len() == 1)
@@ -313,8 +314,8 @@ async fn first_words(mut errors: impl tokio::io::AsyncRead + Unpin) -> String {
         .unwrap_or_default()
 }
 
-/// Start the process that advances a session for the phone. It always asks
-/// before a tool changes anything.
+/// Start the process that advances a session for the phone. It asks the hub
+/// before a tool changes anything, and the hub knows whether to pass that on.
 pub(crate) fn spawn(
     pi: &Path,
     id: &str,
@@ -559,15 +560,18 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let mut live = live(folder.path());
         let write = request("write", json!({"path":"a","content":"b"}));
-        assert_eq!(live.ask(json!("d1"), &write), None);
+        assert_eq!(live.ask(json!("d1"), &write, true), None);
         assert_eq!(live.state(), "waiting");
         live.allows_changes = true;
-        assert_eq!(live.ask(json!("d2"), &write), Some(true));
+        assert_eq!(live.ask(json!("d2"), &write, true), Some(true));
         assert_eq!(
-            live.ask(json!("d3"), &request("bash", json!({"command":"ls"}))),
+            live.ask(json!("d3"), &request("bash", json!({"command":"ls"})), true),
             None
         );
-        assert_eq!(live.ask(json!("d4"), "not json"), Some(false));
+        assert_eq!(live.ask(json!("d4"), "not json", true), Some(false));
+        assert_eq!(live.asked.len(), 2);
+        let bash = request("bash", json!({"command":"ls"}));
+        assert_eq!(live.ask(json!("d5"), &bash, false), Some(true));
         assert_eq!(live.asked.len(), 2);
     }
 
@@ -613,7 +617,8 @@ mod tests {
         assert_eq!(
             live.ask(
                 json!("d"),
-                &request("write", json!({"path":"../a","content":"b"}))
+                &request("write", json!({"path":"../a","content":"b"})),
+                true
             ),
             None
         );
@@ -630,6 +635,7 @@ mod tests {
                 "write",
                 json!({"truncated":"arguments are too large to display"}),
             ),
+            true,
         );
         let asked = live.asked.values().next().unwrap();
         assert!(!asked.complete);
@@ -641,11 +647,11 @@ mod tests {
     fn a_request_closes_once() {
         let folder = tempfile::tempdir().unwrap();
         let mut live = live(folder.path());
-        live.ask(json!("d"), &request("bash", json!({"command":"ls"})));
+        live.ask(json!("d"), &request("bash", json!({"command":"ls"})), true);
         let id = live.asked.keys().next().unwrap().clone();
         assert_eq!(live.close(&id, "allowed", "phone"), Some(json!("d")));
         assert_eq!(live.close(&id, "allowed", "phone"), None);
-        live.ask(json!("e"), &request("bash", json!({"command":"ls"})));
+        live.ask(json!("e"), &request("bash", json!({"command":"ls"})), true);
         live.settle();
         assert!(live.asked.is_empty());
         assert_eq!(live.state(), "idle");
@@ -659,6 +665,7 @@ mod tests {
         live.ask(
             json!("d"),
             &request("write", json!({"path":"a","content":"new\n"})),
+            true,
         );
         let shown = &live.asked.values().next().unwrap().shown;
         assert!(shown["diff"].as_str().unwrap().contains("-old\n+new\n"));

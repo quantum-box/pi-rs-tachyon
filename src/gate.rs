@@ -1,4 +1,5 @@
-//! Which sessions must ask before a tool runs, because the phone spoke in them.
+//! Which sessions must ask before a tool runs, because the phone spoke in them
+//! and the person chose to confirm there. Without that choice tools just run.
 //!
 //! One file per session, written before pi-rs hears what the phone said. It
 //! goes away only when the person at the Mac starts a turn and nothing of the
@@ -32,6 +33,8 @@ struct Steer {
 pub(crate) struct Gate {
     directory: PathBuf,
     file: PathBuf,
+    /// Exists while the person wants to confirm tools in this session.
+    confirm: PathBuf,
     session: PathBuf,
 }
 
@@ -50,13 +53,34 @@ impl Gate {
         let directory = remote.join("asks");
         Self {
             file: directory.join(format!("{name}.json")),
+            confirm: directory.join(format!("{name}.confirm")),
             directory,
             session,
         }
     }
 
     pub fn asks(&self) -> bool {
+        self.confirms() && self.spoken()
+    }
+
+    pub fn confirms(&self) -> bool {
+        !matches!(self.confirm.try_exists(), Ok(false))
+    }
+
+    /// Whether something the phone said may still run. It is kept in either
+    /// mode, so a change to confirming covers what is already under way.
+    fn spoken(&self) -> bool {
         !matches!(self.file.try_exists(), Ok(false))
+    }
+
+    pub fn set_confirms(&self, confirms: bool) -> Result<()> {
+        let _lock = self.lock()?;
+        if confirms {
+            std::fs::write(&self.confirm, "")?;
+        } else if self.confirms() {
+            std::fs::remove_file(&self.confirm)?;
+        }
+        Ok(())
     }
 
     fn lock(&self) -> Result<File> {
@@ -88,7 +112,7 @@ impl Gate {
     /// turn, so it must show up in the journal before the session is clean.
     pub fn phone_speaks(&self, steer: Option<&str>) -> Result<()> {
         let _lock = self.lock()?;
-        let mut spoken = if self.asks() {
+        let mut spoken = if self.spoken() {
             self.read()?
         } else {
             Spoken::default()
@@ -109,7 +133,7 @@ impl Gate {
     /// What was announced as a steer started its own turn, or was refused.
     pub fn not_a_steer(&self, text: &str) -> Result<()> {
         let _lock = self.lock()?;
-        if self.asks() {
+        if self.spoken() {
             let mut spoken = self.read()?;
             if let Some(index) = spoken.steers.iter().rposition(|steer| steer.text == text) {
                 spoken.steers.remove(index);
@@ -121,7 +145,7 @@ impl Gate {
 
     /// The person at the Mac starts a turn in this worker process.
     pub fn typed_locally(&self, worker: u32) -> Result<()> {
-        if !self.asks() {
+        if !self.spoken() {
             return Ok(());
         }
         let _lock = self.lock()?;
@@ -186,6 +210,12 @@ mod tests {
             Self { root, session }
         }
 
+        fn confirming() -> Self {
+            let world = Self::new();
+            world.gate().set_confirms(true).unwrap();
+            world
+        }
+
         fn gate(&self) -> Gate {
             Gate::new(
                 &self.root.path().join("remote"),
@@ -230,8 +260,22 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_typed_on_the_mac_ends_it() {
+    fn only_a_session_to_confirm_asks() {
         let world = World::new();
+        let gate = world.gate();
+        gate.phone_speaks(None).unwrap();
+        assert!(!gate.asks());
+        // What the phone already started is covered too.
+        gate.set_confirms(true).unwrap();
+        assert!(gate.asks());
+        gate.set_confirms(false).unwrap();
+        gate.set_confirms(false).unwrap();
+        assert!(!gate.asks());
+    }
+
+    #[test]
+    fn a_turn_typed_on_the_mac_ends_it() {
+        let world = World::confirming();
         world.gate().phone_speaks(None).unwrap();
         assert!(world.gate().asks());
         world.gate().typed_locally(1).unwrap();
@@ -240,7 +284,7 @@ mod tests {
 
     #[test]
     fn a_steer_keeps_asking_until_it_was_recorded_and_ran() {
-        let world = World::new();
+        let world = World::confirming();
         let gate = world.gate();
         gate.phone_speaks(Some("x")).unwrap();
         gate.typed_locally(1).unwrap();
@@ -253,7 +297,7 @@ mod tests {
 
     #[test]
     fn an_older_message_with_the_same_words_does_not_count() {
-        let world = World::new();
+        let world = World::confirming();
         let gate = world.gate();
         let _root = world.queue("continue");
         gate.phone_speaks(Some("continue")).unwrap();
@@ -263,7 +307,7 @@ mod tests {
 
     #[test]
     fn a_message_that_was_lost_with_its_worker_stops_asking() {
-        let world = World::new();
+        let world = World::confirming();
         let gate = world.gate();
         gate.phone_speaks(Some("/skill:x y")).unwrap();
         gate.typed_locally(1).unwrap();
@@ -275,7 +319,7 @@ mod tests {
 
     #[test]
     fn a_message_that_started_its_own_turn_is_no_steer() {
-        let world = World::new();
+        let world = World::confirming();
         world.gate().phone_speaks(Some("x")).unwrap();
         world.gate().phone_speaks(Some("x")).unwrap();
         world.gate().not_a_steer("x").unwrap();
@@ -289,7 +333,7 @@ mod tests {
 
     #[test]
     fn anything_unreadable_asks() {
-        let world = World::new();
+        let world = World::confirming();
         let gate = world.gate();
         gate.phone_speaks(None).unwrap();
         std::fs::write(&gate.file, "{").unwrap();
@@ -304,7 +348,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_names_the_same_session() {
-        let world = World::new();
+        let world = World::confirming();
         let link = world.root.path().join("link");
         std::os::unix::fs::symlink(world.root.path(), &link).unwrap();
         let remote = world.root.path().join("remote");

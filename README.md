@@ -23,16 +23,23 @@ From then on, just use `pi`. A small background process connects while at least
 one phone is paired; without one, nothing is contacted. Everything is sealed
 between the Mac and the phone, so Tachyon's servers cannot read it.
 
-## Approval
+## Modes
 
-A turn that starts on the phone, or that the phone steers, asks before every
-tool except `read`, `grep`, `find` and `ls`. The question appears on the phone
-and in the terminal, and the first answer counts. Turns you type in the terminal
-run as before.
+Each session has a mode, which you choose in the app:
 
-You can allow file changes for the rest of a session. That covers the session's
-folder, without `.git`. Commands always ask. Commands that start with `/` run on
-the Mac only.
+- **Auto**, the default: tools run without asking, as in the terminal. Whoever
+  can open the app on your phone can run commands on this Mac; the app asks for
+  Face ID, Touch ID or the passcode before it shows a Mac. Update the app before
+  this extension: older apps do not ask, and cannot switch to Confirm.
+- **Confirm**: a turn that starts on the phone, or that the phone steers, asks
+  before every tool except `read`, `grep`, `find` and `ls`. The question appears
+  on the phone and in the terminal, and the first answer counts. Turns you type
+  in the terminal run as before.
+
+While you confirm, you can allow file changes for the rest of a session. That
+covers the session's folder, without `.git`. Commands always ask.
+
+Commands that start with `/` run on the Mac only, in either mode.
 
 ## Notices
 
