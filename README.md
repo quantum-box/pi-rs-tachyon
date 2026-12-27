@@ -34,6 +34,12 @@ You can allow file changes for the rest of a session. That covers the session's
 folder, without `.git`. Commands always ask. Commands that start with `/` run on
 the Mac only.
 
+## Notices
+
+Turn on notices in the app's Mac list. The phone then hears when a tool waits
+for permission, and when work it asked for is done, unless it shows that session
+already. A notice names only this Mac, never anything of the conversation.
+
 ## Manage
 
 - `pi-remote status` lists the phones.

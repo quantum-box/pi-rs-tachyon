@@ -17,6 +17,7 @@ mod gate;
 mod hooks;
 #[cfg(unix)]
 mod hub;
+mod notices;
 #[cfg(unix)]
 mod relay;
 #[cfg(unix)]

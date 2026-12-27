@@ -17,6 +17,7 @@ use crate::account::Account;
 use crate::approval::{self, Decision};
 use crate::cipher::{Channel, Handshake};
 use crate::gate::Gate;
+use crate::notices::{self, Notice, Notices, session_ref};
 use crate::relay::{Ended, Heard, Said};
 use crate::session::{self, Driver, Live, NEVER_STARTED, spawn};
 use crate::store::{self, Host};
@@ -649,6 +650,7 @@ impl Hub {
             }
             // The terminal's file is the truth; phones read it again.
             live.allows_changes = held.allows_changes;
+            live.notices = std::mem::take(&mut held.notices);
         }
         live.driver = Driver::Terminal(local);
         live.running = value["running"] == true;
@@ -1431,6 +1433,7 @@ impl Hub {
                 allows_changes: false,
                 used: Instant::now(),
                 prompted: Some(Instant::now()),
+                notices: Notices::for_phone(),
             },
         );
         self.ask_child(&session, None, json!({"type":"get_state"}));
@@ -1557,6 +1560,7 @@ impl Hub {
         {
             return Some(Err(("failed", error.to_string())));
         }
+        live.notices.for_phone = true;
         match live.driver {
             Driver::Terminal(local) => {
                 self.ask_terminal(local, phone, id, json!({"type":"prompt","text":text}));
@@ -1591,6 +1595,8 @@ impl Hub {
 
     fn abort(&mut self, session: &str) -> Answer {
         let live = self.live(session)?;
+        // Whoever stops the work needs no notice of its end.
+        live.notices.for_phone = false;
         match live.driver {
             Driver::Terminal(local) => self.tell(local, json!({"type":"abort"})),
             Driver::Child(_) => self.ask_child(session, None, json!({"type":"abort"})),
@@ -1944,6 +1950,66 @@ impl Hub {
         }
     }
 
+    // --- Notices ---
+
+    /// What the phones have to be told now: a session, the notice and the
+    /// phones to leave out.
+    fn due_notices(&mut self) -> Vec<(String, Notice, Vec<String>)> {
+        let Some(host) = &self.host else {
+            return Vec::new();
+        };
+        let mut due = Vec::new();
+        for (id, live) in &mut self.sessions {
+            let phones: Vec<_> = host
+                .clients
+                .iter()
+                .map(|client| notices::Phone {
+                    id: client.id.clone(),
+                    watching: self.phones.values().any(|phone| {
+                        matches!(phone, Phone::Ready { key, open: Some(open), .. }
+                            if *key == client.public_key && open.session == *id)
+                    }),
+                })
+                .collect();
+            let waits_since = live.asked.values().map(|asked| asked.since).min();
+            if let Some((notice, except)) = live.notices.due(waits_since, live.running, &phones) {
+                due.push((id.clone(), notice, except));
+            }
+        }
+        due
+    }
+
+    fn notify(&mut self) {
+        for (session, notice, except) in self.due_notices() {
+            let Some(host) = self.host.clone() else {
+                return;
+            };
+            let Some(id) = host.id else { return };
+            let account = self.account.clone();
+            tokio::spawn(async move {
+                let reference = session_ref(&id, &session);
+                // A notice is a convenience: the phone shows the same state
+                // once it connects, so one more attempt is enough.
+                for wait in [0, 5] {
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    let sent = account
+                        .notify(
+                            &host.tenant,
+                            &id,
+                            &host.public_key,
+                            notice,
+                            &reference,
+                            &except,
+                        )
+                        .await;
+                    if sent.is_ok() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
     // --- Housekeeping ---
 
     fn sweep(&mut self) {
@@ -1993,6 +2059,7 @@ impl Hub {
         for (session, dialog) in expired {
             self.respond(&session, &dialog, false);
         }
+        self.notify();
         let watched: Vec<String> = self
             .phones
             .values()
@@ -2275,6 +2342,7 @@ mod tests {
                 allows_changes: false,
                 used: Instant::now(),
                 prompted: None,
+                notices: Notices::default(),
             };
             let request = json!({"toolName":tool,"args":{"command":"make"}}).to_string();
             assert_eq!(live.ask(json!("d"), &request), None);
@@ -2377,6 +2445,36 @@ mod tests {
             json!({"type":"answer","dialog":"d","allowed":true})
         );
         assert!(terminal.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_phone_that_shows_the_session_needs_no_notice() {
+        let (one, two) = (phone(), phone());
+        let mut world = World::new(&[&one, &two]);
+        assert!(world.join(7, &one));
+        let (approval, _terminal) = world.waiting_session("bash");
+        let live = world.hub.sessions.get_mut("s").unwrap();
+        live.asked[&approval].since -= notices::PAUSE;
+        let Some(Phone::Ready { open, .. }) = world.hub.phones.get_mut(&7) else {
+            panic!("not connected")
+        };
+        *open = Some(Open {
+            session: "s".into(),
+            seq: 0,
+        });
+        let except = vec!["rhp_0".to_owned()];
+        assert_eq!(
+            world.hub.due_notices(),
+            [("s".to_owned(), Notice::Waiting, except)]
+        );
+        // It leaves without an answer.
+        world.hub.drop_phone(7);
+        let except = vec!["rhp_1".to_owned()];
+        assert_eq!(
+            world.hub.due_notices(),
+            [("s".to_owned(), Notice::Waiting, except)]
+        );
+        assert!(world.hub.due_notices().is_empty());
     }
 
     #[test]
