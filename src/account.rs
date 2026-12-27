@@ -180,6 +180,25 @@ impl Account {
         .map(|_| ())
     }
 
+    /// Tell the phones except `except`. The server words the text.
+    pub async fn notify(
+        &self,
+        tenant: &str,
+        host: &str,
+        key: &str,
+        notice: crate::notices::Notice,
+        session_ref: &str,
+        except: &[String],
+    ) -> Result<()> {
+        self.change(
+            tenant,
+            json!({"action":"notify","host_id":host,"public_key":key,
+                "notice":notice.name(),"session_ref":session_ref,"except":except}),
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub async fn ticket(&self, tenant: &str, host: &str, key: &str) -> Result<String> {
         self.change(
             tenant,

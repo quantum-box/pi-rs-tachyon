@@ -46,6 +46,7 @@ pub(crate) struct Live {
     pub used: Instant,
     /// A message was handed over and its run has not been reported yet.
     pub prompted: Option<Instant>,
+    pub notices: crate::notices::Notices,
 }
 
 impl Live {
@@ -70,6 +71,7 @@ impl Live {
             allows_changes: false,
             used: Instant::now(),
             prompted: None,
+            notices: Default::default(),
         })
     }
 
@@ -197,6 +199,7 @@ impl Live {
         }
         self.transcript.settle();
         if std::mem::take(&mut self.running) {
+            self.notices.run_ended();
             self.emit_state();
         }
     }
@@ -543,6 +546,7 @@ mod tests {
             allows_changes: false,
             used: Instant::now(),
             prompted: None,
+            notices: Default::default(),
         }
     }
 

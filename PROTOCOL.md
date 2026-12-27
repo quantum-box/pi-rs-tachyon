@@ -20,6 +20,9 @@ a folder or a file name.
   - `{"action":"unregister","host_id"}`
   - `{"action":"pair","host_id","label","public_key"}` (Mac, after the owner agreed)
   - `{"action":"unpair","host_id","client_id"}`
+  - `{"action":"subscribe","host_id","public_key","push_token":text|null,"sandbox":bool}`
+    (phone; see Notices)
+  - `{"action":"notify","host_id","public_key","notice":"waiting"|"finished","session_ref","except":[client id]}` (Mac)
   - `{"action":"ticket","host_id","role":"host"|"client"|"pairing","public_key"}`;
     `public_key` is omitted for `pairing`.
 
@@ -163,6 +166,24 @@ waiting to run, also after a failed run or a restart.
 The terminal shows the same question with "No" selected, and the first answer
 counts. When a call is too long to show there, the other choice says so; the
 phone shows all of it.
+
+## Notices
+
+`GET` also answers `"notices": bool`, whether the server can send them, and
+`"notices": bool` for each client, whether it takes them. An older server has
+neither.
+
+The Mac asks the server to notify when a tool has waited for permission for 3
+seconds, once for each question and phone, and 3 seconds after a run ended that
+a phone took part in. It leaves out phones that show the session. The server
+words the text and adds only the Mac's label, so nothing of the conversation
+reaches it or Apple. A Mac may send 20 a minute.
+
+`session_ref` is the first 32 hexadecimal digits of the SHA-256 of
+`pi-remote-notice`, the host id and the session id, separated by line feeds.
+The phone compares it with the sessions the Mac lists. The notification carries
+`pi_host` and `pi_session` with the two values, and no button: a tool is allowed
+only after the person saw what it does.
 
 ## On the Mac
 
