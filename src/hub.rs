@@ -18,6 +18,7 @@ use crate::approval::{self, Decision};
 use crate::cipher::{Channel, Handshake};
 use crate::gate::Gate;
 use crate::notices::{self, Notice, Notices, session_ref};
+use crate::power;
 use crate::relay::{Ended, Heard, Said};
 use crate::session::{self, Driver, Live, NEVER_STARTED, spawn};
 use crate::store::{self, Host};
@@ -57,6 +58,7 @@ enum Input {
     },
     PairingReady(u64, std::result::Result<Host, String>),
     Paired(u64, u32, std::result::Result<store::Client, String>),
+    Power(Value),
 }
 
 enum Phone {
@@ -155,6 +157,9 @@ struct Hub {
     connected: bool,
     problem: Option<String>,
     awake: Option<std::process::Child>,
+    /// The battery as every phone knows it, and when it was last looked at.
+    power: Option<Value>,
+    power_read: Option<Instant>,
 }
 
 pub(crate) fn socket(directory: &Path) -> PathBuf {
@@ -218,6 +223,8 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
         connected: false,
         problem: None,
         awake: None,
+        power: None,
+        power_read: None,
     };
     hub.update_wanted();
     let mut flush = tokio::time::interval(FLUSH);
@@ -242,6 +249,7 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
             }
             _ = sweep.tick() => {
                 hub.sweep();
+                hub.look_at_power();
                 hub.publish();
                 let used = hub.pairing.is_some()
                     || hub.host.as_ref().is_some_and(|host| !host.clients.is_empty());
@@ -385,6 +393,7 @@ impl Hub {
             }
             Input::LocalSaid(id, value) => self.local(id, &value),
             Input::LocalClosed(id) => self.local_closed(id),
+            Input::Power(power) => self.power_is(power),
             Input::Relay(Heard::Text(value)) => self.relay_text(&value),
             Input::Relay(Heard::Frame { peer, frame }) => self.frame(peer, &frame),
             Input::RelayDown(ended, problem) => {
@@ -1185,6 +1194,8 @@ impl Hub {
                 let catalog = self.catalog.clone();
                 let label = self.host.as_ref().map(|host| host.label.clone());
                 let instance = self.instance.clone();
+                // The next sweep looks at the battery and tells it.
+                (self.power, self.power_read) = (None, None);
                 self.beside(phone, id, move || {
                     let mut folders: Vec<PathBuf> = Vec::new();
                     for known in sessions(&catalog) {
@@ -1391,9 +1402,39 @@ impl Hub {
     }
 
     fn sessions_changed(&mut self) {
+        self.tell_phones(&json!({"event":{"type":"sessions"}}));
+    }
+
+    fn tell_phones(&mut self, message: &Value) {
         let peers: Vec<u32> = self.phones.keys().copied().collect();
         for peer in peers {
-            self.send(peer, &json!({"event":{"type":"sessions"}}));
+            self.send(peer, message);
+        }
+    }
+
+    fn look_at_power(&mut self) {
+        let watched = self
+            .phones
+            .values()
+            .any(|phone| matches!(phone, Phone::Ready { .. }));
+        if !watched
+            || self
+                .power_read
+                .is_some_and(|read| read.elapsed() < power::EVERY)
+        {
+            return;
+        }
+        self.power_read = Some(Instant::now());
+        let inputs = self.inputs.clone();
+        tokio::spawn(async move {
+            let _ = inputs.send(Input::Power(power::read().await));
+        });
+    }
+
+    fn power_is(&mut self, power: Value) {
+        if self.power.as_ref() != Some(&power) {
+            self.tell_phones(&json!({"event":{"type":"power","power":power}}));
+            self.power = Some(power);
         }
     }
 
@@ -2340,6 +2381,8 @@ mod tests {
                 connected: true,
                 problem: None,
                 awake: None,
+                power: None,
+                power_read: None,
             };
             Self {
                 hub,
@@ -2650,6 +2693,24 @@ mod tests {
         assert!(world.hub.sessions["s"].asked.is_empty());
         world.hub.local(1, &dialog("t"));
         assert_eq!(world.hub.sessions["s"].asked.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_phone_hears_the_battery_when_it_changed() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let full = json!({"percent":100,"plugged":true});
+        world.hub.power_is(full.clone());
+        world.hub.power_is(full.clone());
+        assert_eq!(world.hub.power, Some(full));
+        world.hub.power_is(Value::Null);
+        assert_eq!(world.hub.power, Some(Value::Null));
+        world.hub.request(
+            1,
+            &owner.key,
+            &json!({"id":"h","method":"hello","params":{"protocol":1}}),
+        );
+        assert!(world.hub.power.is_none(), "a new connection knows nothing");
     }
 
     #[test]

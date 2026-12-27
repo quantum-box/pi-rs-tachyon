@@ -19,6 +19,8 @@ mod hooks;
 mod hub;
 mod notices;
 #[cfg(unix)]
+mod power;
+#[cfg(unix)]
 mod relay;
 #[cfg(unix)]
 mod service;
