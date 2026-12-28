@@ -510,6 +510,14 @@ impl Hub {
     fn local(&mut self, id: u64, value: &Value) {
         match value["type"].as_str() {
             Some("ask") => self.announce(id, value),
+            Some("steer") => {
+                if let Some(key) = self.hook_session(value).map(|live| live.id.clone())
+                    && let Some(live) = self.sessions.get_mut(&key)
+                {
+                    live.review.manual();
+                }
+                self.tell(id, json!({"type":"ack"}));
+            }
             Some("open") => self.terminal_open(id, value),
             Some("event") => {
                 if let Some(session) = self.held_by(id) {
@@ -626,26 +634,31 @@ impl Hub {
             .map(|live| live.id.clone())
     }
 
+    fn hook_session(&self, value: &Value) -> Option<&Live> {
+        let path = PathBuf::from(value["path"].as_str()?);
+        let path = path.canonicalize().unwrap_or(path);
+        self.sessions.values().find(|live| {
+            matches!(live.driver, Driver::Terminal(_))
+                && (live.path == path || live.path.canonicalize().is_ok_and(|real| real == path))
+        })
+    }
+
     /// A hook is about to ask in the terminal. It learns whether the phone
     /// already allowed this kind of call.
     fn announce(&mut self, local: u64, value: &Value) {
-        let path = PathBuf::from(value["path"].as_str().unwrap_or_default());
-        let path = path.canonicalize().unwrap_or(path);
         let request = value["request"].to_string();
-        let live = self.sessions.values().find(|live| {
-            matches!(live.driver, Driver::Terminal(_))
-                && (live.path == path || live.path.canonicalize().is_ok_and(|real| real == path))
-        });
+        let live = self.hook_session(value);
         let allowed = live.is_some_and(|live| {
             let mode = Gate::new(&self.directory, &live.path).mode();
             mode != Mode::Ai && live.covers(&request, mode == Mode::Confirm)
         });
-        if let (false, Some(live), Some(title)) = (allowed, live, value["title"].as_str()) {
+        if let (false, Some(session), Some(title)) =
+            (allowed, live.map(|v| v.id.clone()), value["title"].as_str())
+        {
             if self.announced.len() >= REMEMBERED {
                 self.announced.clear();
             }
-            self.announced
-                .insert(title.into(), (live.id.clone(), request));
+            self.announced.insert(title.into(), (session, request));
         }
         self.tell(local, json!({"type":"announced","allowed":allowed}));
     }
@@ -2021,6 +2034,7 @@ impl Hub {
                     return;
                 };
                 let title = live.transcript.title.clone();
+                live.review.observe(&record.event);
                 let applied = live.transcript.apply(&record);
                 let renamed = title != live.transcript.title;
                 if applied == Applied::Rebuild {
@@ -2937,6 +2951,45 @@ mod tests {
             json!({"type":"extension_ui_response","id":"local-check","confirmed":true})
         );
         assert!(world.hub.sessions["s"].asked.is_empty());
+    }
+
+    #[test]
+    fn terminal_input_invalidates_the_active_review_and_the_rest_of_the_turn() {
+        for source in ["hook", "record"] {
+            let mut world = World::new(&[]);
+            let (_, mut terminal) = world.waiting_session("bash");
+            let live = world.hub.sessions.get_mut("s").unwrap();
+            live.settle();
+            live.review = review::Turn::first(&json!({"text":"run tests","aiReview":true}));
+            let message = json!({"toolName":"bash","args":{"command":"cargo test"}}).to_string();
+            let user = |n: u64, text: &str| {
+                json!({"type":"record","record":{
+                    "version":1,"id":n,"parent":null,"event":{"type":"user","content":text}
+                }})
+            };
+            world.hub.worker_event("s", &user(1, "run tests"));
+            let token = world
+                .hub
+                .sessions
+                .get_mut("s")
+                .unwrap()
+                .review
+                .begin(json!("reviewing"), &message)
+                .unwrap()
+                .0;
+            if source == "hook" {
+                world
+                    .hub
+                    .local(2, &json!({"type":"steer","path":"/s.jsonl"}));
+            } else {
+                world.hub.worker_event("s", &user(2, "do not run tests"));
+            }
+            world.hub.reviewed("s", token, Verdict::Allow);
+            assert!(terminal.try_recv().is_err(), "{source}");
+            let live = world.hub.sessions.get_mut("s").unwrap();
+            assert_eq!(live.asked.len(), 1);
+            assert!(live.review.begin(json!("later"), &message).is_none());
+        }
     }
 
     #[test]

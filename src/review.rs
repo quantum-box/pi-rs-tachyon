@@ -61,6 +61,18 @@ impl Turn {
                 .then(|| text.to_owned());
     }
 
+    pub fn observe(&mut self, event: &pi_rs_core::Event) {
+        use pi_rs_core::Event;
+        match event {
+            Event::User { content, .. } if self.intent.as_ref() == Some(content) => {}
+            Event::User { .. }
+            | Event::UserWithImages { .. }
+            | Event::InputQueued { .. }
+            | Event::InputQueuedWithImages { .. } => self.manual(),
+            _ => {}
+        }
+    }
+
     pub fn manual(&mut self) {
         self.invalidate();
         self.intent = None;
