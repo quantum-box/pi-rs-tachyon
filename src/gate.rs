@@ -1,5 +1,5 @@
-//! Which sessions must ask before a tool runs, because the phone spoke in them
-//! and the person chose to confirm there. Without that choice tools just run.
+//! A phone turn uses AI review unless the owner has chosen another policy.
+//! Local turns stay independent of the phone's policy.
 //!
 //! One file per session, written before pi-rs hears what the phone said. It
 //! goes away only when the person at the Mac starts a turn and nothing of the
@@ -30,10 +30,28 @@ struct Steer {
     worker: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Mode {
+    Confirm,
+    Ai,
+    Auto,
+}
+
+impl Mode {
+    /// Legacy clients must never interpret review as unrestricted execution.
+    pub fn wire(self) -> &'static str {
+        if self == Self::Auto {
+            "auto"
+        } else {
+            "confirm"
+        }
+    }
+}
+
 pub(crate) struct Gate {
     directory: PathBuf,
     file: PathBuf,
-    /// Exists while the person wants to confirm tools in this session.
+    /// Legacy empty files mean manual approval. Older hooks check existence only.
     confirm: PathBuf,
     session: PathBuf,
 }
@@ -63,23 +81,40 @@ impl Gate {
         self.confirms() && self.spoken()
     }
 
-    pub fn confirms(&self) -> bool {
-        !matches!(self.confirm.try_exists(), Ok(false))
+    pub fn mode(&self) -> Mode {
+        match std::fs::read(&self.confirm) {
+            Ok(data) if data == b"auto" => Mode::Auto,
+            Ok(data) if data == b"ai" => Mode::Ai,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Mode::Ai,
+            _ => Mode::Confirm,
+        }
     }
 
-    /// Whether something the phone said may still run. It is kept in either
+    pub fn confirms(&self) -> bool {
+        self.mode() != Mode::Auto
+    }
+
+    /// Whether something the phone said may still run. It is kept in every
     /// mode, so a change to confirming covers what is already under way.
     fn spoken(&self) -> bool {
         !matches!(self.file.try_exists(), Ok(false))
     }
 
-    pub fn set_confirms(&self, confirms: bool) -> Result<()> {
+    pub fn set_mode(&self, mode: Mode) -> Result<()> {
         let _lock = self.lock()?;
-        if confirms {
-            std::fs::write(&self.confirm, "")?;
-        } else if self.confirms() {
-            std::fs::remove_file(&self.confirm)?;
-        }
+        self.write_mode(mode)
+    }
+
+    fn write_mode(&self, mode: Mode) -> Result<()> {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+        file.write_all(match mode {
+            Mode::Confirm => b"",
+            Mode::Ai => b"ai",
+            Mode::Auto => b"auto",
+        })?;
+        file.as_file().sync_all()?;
+        file.persist(&self.confirm).map_err(|error| error.error)?;
         Ok(())
     }
 
@@ -112,6 +147,10 @@ impl Gate {
     /// turn, so it must show up in the journal before the session is clean.
     pub fn phone_speaks(&self, steer: Option<&str>) -> Result<()> {
         let _lock = self.lock()?;
+        // Keep older terminal hooks asking the hub during a rolling upgrade.
+        if !self.confirm.try_exists()? {
+            self.write_mode(Mode::Ai)?;
+        }
         let mut spoken = if self.spoken() {
             self.read()?
         } else {
@@ -212,7 +251,7 @@ mod tests {
 
         fn confirming() -> Self {
             let world = Self::new();
-            world.gate().set_confirms(true).unwrap();
+            world.gate().set_mode(Mode::Confirm).unwrap();
             world
         }
 
@@ -260,16 +299,22 @@ mod tests {
     }
 
     #[test]
-    fn only_a_session_to_confirm_asks() {
+    fn phone_turns_default_to_review_and_preserve_explicit_modes() {
         let world = World::new();
         let gate = world.gate();
         gate.phone_speaks(None).unwrap();
-        assert!(!gate.asks());
-        // What the phone already started is covered too.
-        gate.set_confirms(true).unwrap();
         assert!(gate.asks());
-        gate.set_confirms(false).unwrap();
-        gate.set_confirms(false).unwrap();
+        assert_eq!(gate.mode(), Mode::Ai);
+        assert!(gate.confirm.exists());
+        std::fs::write(&gate.confirm, "bad mode").unwrap();
+        assert_eq!(gate.mode(), Mode::Confirm);
+        // What the phone already started is covered too.
+        gate.set_mode(Mode::Confirm).unwrap();
+        assert!(gate.asks());
+        assert_eq!(gate.mode(), Mode::Confirm);
+        gate.set_mode(Mode::Auto).unwrap();
+        gate.phone_speaks(None).unwrap();
+        assert_eq!(world.gate().mode(), Mode::Auto);
         assert!(!gate.asks());
     }
 

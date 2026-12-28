@@ -10,6 +10,8 @@ mod approval;
 #[cfg(unix)]
 mod cipher;
 #[cfg(unix)]
+mod classifier;
+#[cfg(unix)]
 mod cli;
 #[cfg(unix)]
 mod gate;
@@ -22,6 +24,8 @@ mod notices;
 mod power;
 #[cfg(unix)]
 mod relay;
+#[cfg(unix)]
+mod review;
 #[cfg(unix)]
 mod service;
 #[cfg(unix)]

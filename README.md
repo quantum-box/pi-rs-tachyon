@@ -1,7 +1,7 @@
 # pi-rs-tachyon
 
 `pi-remote` is a [pi-rs](https://github.com/quantum-box/pi-rs) extension. With
-the Tachyon AI app for iPhone, read this Mac's sessions, send messages, approve
+the Tachyon AI app for iPhone or Android, read this Mac's sessions, send messages, approve
 tools, see changes, choose the model and stop a turn.
 Upstream Pi has no counterpart. macOS and Linux only.
 
@@ -25,21 +25,31 @@ between the Mac and the phone, so Tachyon's servers cannot read it.
 
 ## Modes
 
-Each session has a mode, which you choose in the app:
+Update the Mac and the phone together. Choose a mode in the session's input bar:
 
-- **Auto**, the default: tools run without asking, as in the terminal. Whoever
-  can open the app on your phone can run commands on this Mac; the app asks for
-  Face ID, Touch ID or the passcode before it shows a Mac. Update the app before
-  this extension: older apps do not ask, and cannot switch to Confirm.
-- **Confirm**: a turn that starts on the phone, or that the phone steers, asks
-  before every tool except `read`, `grep`, `find` and `ls`. The question appears
-  on the phone and in the terminal, and the first answer counts. Turns you type
-  in the terminal run as before.
+- **AI review (AI確認)** is the default. On Apple silicon with macOS 26 or
+  later, build with an SDK that includes Foundation Models and enable Apple
+  Intelligence. A separate, tool-free model on this Mac compares the phone
+  request with the exact tool and arguments. The reviewer has no network client.
+  Only a limited set of local commands (such as `cargo test`), new source
+  files and small, in-project edits are eligible. Other operations, including
+  pushes, deployments, deletion and whole-file overwrites, require a person.
+  Recognized private-key references are blocked. A check that times out,
+  lacks context, or cannot use the model always asks for one-time approval.
+- **Confirm (承認制)** asks before commands and edits. You can also grant
+  subsequent file changes inside the project, excluding `.git`, for this session.
+  Switching modes clears that grant.
+- **Full auto (全自動)** skips both reviews. Only choose it for trusted work.
 
-While you confirm, you can allow file changes for the rest of a session. That
-covers the session's folder, without `.git`. Commands always ask.
+Read-only tools (`read`, `read_text`, `grep`, `find`, `ls`) run directly.
+The phone verifies its owner before entering a Mac or selecting AI review
+or full auto. Explicit Confirm settings survive the update. Older versions
+had no saved setting for automatic execution, so those sessions start in AI
+review too. Previously opened permission requests still need an answer.
 
-Commands that start with `/` run on the Mac only, in either mode.
+AI review can be wrong. It does not isolate a project: builds and tests can
+execute project code and use the network. Use Confirm for unfamiliar projects.
+A terminal-only turn is unchanged. Slash commands run only on the Mac.
 
 ## Notices
 

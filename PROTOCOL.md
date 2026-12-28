@@ -100,23 +100,23 @@ person to check.
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","folders":[{"path","name"}]}` |
+| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name"}]}` |
 | `sessions.list` | `{}` | `{"sessions":[Session]}`, newest first, at most 100 |
 | `session.open` | `{"session","epoch"?,"after"?}` | see below |
 | `session.close` | `{"session"}` | `{}` |
-| `session.create` | `{"folder","text"}` | `{"session":"<session id>"}`; `folder` is a `path` from `hello` |
-| `session.prompt` | `{"session","text"}` | `{"queued":bool}`; while a turn runs the text steers it |
+| `session.create` | `{"folder","text","aiReview":true}` | `{"session":"<session id>"}`; `folder` is a `path` from `hello` |
+| `session.prompt` | `{"session","text","aiReview":true}` | `{"queued":bool}`; while a turn runs the text steers it |
 | `session.abort` | `{"session"}` | `{}` |
 | `models.list` | `{"session"}` | `{"models":[{"provider","id","name"}],"current":{"provider","id"}}` |
 | `session.model` | `{"session","provider","id"}` | `{}`; `busy` while a turn runs |
-| `session.mode` | `{"session","mode":"auto"\|"confirm","verified":bool}` | `{}`; `auto` needs `verified: true` |
+| `session.mode` | `{"session","mode":"ai"\|"auto"\|"confirm","verified":bool}` | `{}`; `ai` and `auto` need `verified: true` |
 | `approval.answer` | `{"session","approval","decision":"allow_once"\|"allow_session"\|"deny","verified":bool}` | `{}`; `not_found` when it was already answered |
 | `session.diff` | `{"session"}` | `{"diff":"<unified diff>","truncated":bool}` of the working folder |
 
 `Session` is `{"id","title","folder","folder_name","updated_at":ms,"state":"idle"|"running"|"waiting","in_terminal":bool}`.
 
 `session.open` subscribes to one session and answers
-`{"session":Session,"epoch","seq","reset":bool,"items":[Item],"events":[Event],"approvals":[Approval],"model":{"provider","id"}|null,"mode":"auto"|"confirm"}`.
+`{"session":Session,"epoch","seq","reset":bool,"items":[Item],"events":[Event],"approvals":[Approval],"model":{"provider","id"}|null,"mode":"auto"|"confirm","aiReview":bool}`.
 An older Mac sends no `mode`; it always confirms.
 With `reset: true`, replace everything with `items`. With `reset: false`, `items`
 is empty and `events` continues after `after`. Only the opened session sends
@@ -132,7 +132,7 @@ session. A gap, or another `epoch`, means: open again.
 - `{"type":"approval","approval":Approval}`
 - `{"type":"approval_done","id","decision":"allowed"|"denied"|"expired","by":"phone"|"terminal"|"system"}`
 - `{"type":"model","provider","id"}`
-- `{"type":"mode","mode"}`
+- `{"type":"mode","mode","aiReview":bool}`
 
 `{"event":{"type":"sessions"}}` without a session says that the list changed.
 `{"event":{"type":"power","power":Power|null}}` without a session tells the
@@ -161,11 +161,27 @@ extension's command runs its own code, which no approval covers. Paths and
 
 ## Approval
 
-A session is in the mode `auto` until the phone chooses `confirm`. In `auto`,
-tools run without a question, as they do for a turn typed on the Mac. The phone
-must verify its owner before it shows a Mac or chooses `auto`. A question that is
-open when the mode changes still needs its answer. The rest of this section is
-about `confirm`.
+The `hello` result advertises support with `aiReview: true`. The updated phone
+does not start a session on a hub missing this capability, because the first
+prompt may run immediately. The hub applies the default before the first prompt.
+
+| Policy | session.mode request | Open result and mode event |
+| --- | --- | --- |
+| AI review (default) | `ai` | `mode: "confirm", aiReview: true` |
+| Manual confirmation | `confirm` | `mode: "confirm", aiReview: false` |
+| Full auto | `auto` | `mode: "auto", aiReview: false` |
+
+A phone indicates it understands AI review on each create or prompt request
+with `aiReview: true`. Without that flag a turn in AI mode requires manual
+approval, even if a supporting phone is also connected.
+An older phone can decode both guarded modes as `confirm`. Selecting either
+`ai` or `auto` requires fresh owner verification. The Mac persists the mode
+and invalidates pending reviews and session grants when it changes. The first
+phone prompt is the review context. An intervening steer, an unknown context
+or a failed local inference defers to the person. A pending review is bound
+to one live dialog and discarded on cancellation or settlement. AI review
+never offers or honors `allow_session`. The [decision table](docs/src/ai-review-rules.md)
+describes how the Mac combines policy and model output.
 
 The phone may enable an allow button only after the person could see all of
 `detail` and `diff`, and sends `verified: true` only after Face ID, Touch ID or
@@ -209,13 +225,13 @@ only after the person saw what it does.
   `pi --mode rpc --acp-permissions`. It ends 10 seconds after its last use, or
   at once when a terminal wants the session. While it works, the session file
   is locked and the terminal cannot open it.
-- `remote/asks/` has a `.confirm` file for each session in the mode `confirm`,
-  and a `.json` file for each session in which the phone spoke. Tools ask when
-  both exist. The second is written in either mode, before pi-rs hears what the
-  phone said. A `before_tool` hook reads them. An `input` hook removes the second
-  when the person at the Mac starts a turn and nothing of the phone can still be
-  waiting. If a file or the session cannot be read, tools ask. Without a terminal
-  to ask in, they are refused.
+- `remote/asks/` contains a per-session `.confirm` policy (empty for manual,
+  `ai` for AI review, `auto` for full auto). Unknown contents fail to manual.
+  The default is AI review when the file does not exist. The hub writes
+  the marker before forwarding a phone prompt so older hooks still consult
+  the hub. A separate `.json` records outstanding phone input. An input hook
+  clears it once the person at the Mac starts a local turn with nothing
+  outstanding from the phone.
 - Hooks run in the order in which extensions are loaded. An extension that
   rewrites tool calls belongs before this one, or it changes what was allowed.
 - The hook that asks belongs to this extension. Opening a session with

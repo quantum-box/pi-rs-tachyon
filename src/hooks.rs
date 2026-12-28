@@ -162,6 +162,11 @@ impl Extension for Remote {
         let Some(session) = must_ask(name) else {
             return Ok(Decision::Allow);
         };
+        if Gate::new(&store::directory(), &session).mode() == crate::gate::Mode::Ai
+            && (args.to_string().len() > MAX_ARGUMENT_BYTES || crate::review::blocked(args))
+        {
+            return Ok(Decision::Deny("AI review blocked this operation.".into()));
+        }
         if !host.has_ui() {
             return Ok(Decision::Deny(
                 "Tool permission could not be requested.".into(),
