@@ -1,0 +1,67 @@
+strength = ["deny", "ask", "allow"]
+[scene.review]
+title = "AI確認での操作の実行直前"
+[scene.review.conditions]
+scope = ["blocked", "manual", "eligible"]
+verdict = ["deny", "ask", "allow"]
+current = ["yes","no"]
+
+[[promise]]
+scene = "review"
+text = "許可条件がすべて揃うときだけ実行する"
+outcome = "allow"
+only = { scope = ["eligible"], verdict = ["allow"], current = ["yes"] }
+
+[[rule]]
+id = "R1"
+scene = "review"
+outcome = "deny"
+status = "新規"
+text = "秘密鍵の流出など禁止対象に一致する"
+why = "判定にかかわらず実行しない"
+when = { scope = ["blocked"] }
+
+[[rule]]
+id = "R2"
+scene = "review"
+outcome = "deny"
+status = "新規"
+text = "審査用モデルが拒否した"
+why = "依頼外の操作を止める"
+when = { verdict = ["deny"] }
+
+[[rule]]
+id = "R3"
+scene = "review"
+outcome = "ask"
+status = "新規"
+text = "自動許可の対象外の操作"
+why = "外部送信や削除などは本人が確認する"
+when = { scope = ["manual"] }
+
+[[rule]]
+id = "R4"
+scene = "review"
+outcome = "ask"
+status = "新規"
+text = "判定が不明か確認が必要"
+why = "審査失敗時に許可しない"
+when = { verdict = ["ask"] }
+
+[[rule]]
+id = "R5"
+scene = "review"
+outcome = "ask"
+status = "新規"
+text = "審査中に依頼またはモードが変わった"
+why = "古い許可を使わない"
+when = { current = ["no"] }
+
+[[rule]]
+id = "R6"
+scene = "review"
+outcome = "allow"
+status = "新規"
+text = "同じ依頼で許可対象の操作を審査用モデルが許可した"
+why = "通常の作業を中断しない"
+when = { scope = ["eligible"], verdict = ["allow"], current = ["yes"] }

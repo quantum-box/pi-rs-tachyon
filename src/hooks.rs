@@ -120,14 +120,18 @@ impl Extension for Remote {
         event: &InputEvent,
         _: Option<&ExtensionState>,
     ) -> ExtensionResult<InputAction> {
-        // What joins a running turn does not start one.
         if event.source == InputSource::Interactive
-            && event.streaming_behavior.is_none()
             && let Some(session) = session()
         {
-            // On failure the session keeps asking.
-            let _ = Gate::new(&store::directory(), &session)
-                .typed_locally(std::os::unix::process::parent_id());
+            let gate = Gate::new(&store::directory(), &session);
+            if event.streaming_behavior.is_some() {
+                // Invalidate before the worker journals the new input. Never send its text.
+                if gate.asks() {
+                    let _ = crate::cli::exchange(&json!({"type":"steer","path":session}));
+                }
+            } else {
+                let _ = gate.typed_locally(std::os::unix::process::parent_id());
+            }
         }
         Ok(InputAction::Continue)
     }
@@ -162,6 +166,11 @@ impl Extension for Remote {
         let Some(session) = must_ask(name) else {
             return Ok(Decision::Allow);
         };
+        if Gate::new(&store::directory(), &session).mode() == crate::gate::Mode::Ai
+            && (args.to_string().len() > MAX_ARGUMENT_BYTES || crate::review::blocked(args))
+        {
+            return Ok(Decision::Deny("AI review blocked this operation.".into()));
+        }
         if !host.has_ui() {
             return Ok(Decision::Deny(
                 "Tool permission could not be requested.".into(),

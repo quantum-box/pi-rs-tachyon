@@ -16,10 +16,11 @@ use tokio::sync::{mpsc, watch};
 use crate::account::Account;
 use crate::approval::{self, Decision};
 use crate::cipher::{Channel, Handshake};
-use crate::gate::Gate;
+use crate::gate::{Gate, Mode};
 use crate::notices::{self, Notice, Notices, session_ref};
 use crate::power;
 use crate::relay::{Ended, Heard, Said};
+use crate::review::{self, Scope, Verdict};
 use crate::session::{self, Driver, Live, NEVER_STARTED, spawn};
 use crate::store::{self, Host};
 use crate::transcript::{Applied, Transcript};
@@ -50,6 +51,7 @@ enum Input {
     /// What the server lists for this Mac, or that it no longer does.
     Listed(Option<Vec<String>>),
     Child(String, Option<Value>),
+    Reviewed(String, uuid::Uuid, Verdict),
     /// The result of work done beside the loop, for one phone's request.
     Finished {
         phone: String,
@@ -410,6 +412,7 @@ impl Hub {
             }
             Input::Listed(keys) => self.listed(keys),
             Input::Child(id, value) => self.child(&id, value),
+            Input::Reviewed(id, token, verdict) => self.reviewed(&id, token, verdict),
             Input::Finished { phone, id, answer } => self.answer(&phone, &id, answer),
             Input::PairingReady(local, result) => self.pairing_ready(local, result),
             Input::Paired(local, peer, result) => self.paired(local, peer, result),
@@ -507,6 +510,14 @@ impl Hub {
     fn local(&mut self, id: u64, value: &Value) {
         match value["type"].as_str() {
             Some("ask") => self.announce(id, value),
+            Some("steer") => {
+                if let Some(key) = self.hook_session(value).map(|live| live.id.clone())
+                    && let Some(live) = self.sessions.get_mut(&key)
+                {
+                    live.review.manual();
+                }
+                self.tell(id, json!({"type":"ack"}));
+            }
             Some("open") => self.terminal_open(id, value),
             Some("event") => {
                 if let Some(session) = self.held_by(id) {
@@ -539,6 +550,13 @@ impl Hub {
                     steer,
                 }) = value["id"].as_str().and_then(|id| self.asked.remove(id))
                 {
+                    if steer.is_some()
+                        && (value["result"]["queued"] != false || !value["error"].is_null())
+                        && let Some(live) = self.sessions.get_mut(&session)
+                    {
+                        live.review.manual();
+                        live.prompted = None;
+                    }
                     // Refused, or it started a turn of its own.
                     if value["result"]["queued"] != true
                         && let Some(text) = steer
@@ -581,7 +599,7 @@ impl Hub {
                 self.tell(
                     id,
                     json!({
-                        "type":"status","version":env!("CARGO_PKG_VERSION"),
+                        "type":"status","version":env!("CARGO_PKG_VERSION"),"aiReview":true,
                         "connected":self.connected,"problem":self.problem,"phones":phones
                     }),
                 );
@@ -616,25 +634,31 @@ impl Hub {
             .map(|live| live.id.clone())
     }
 
+    fn hook_session(&self, value: &Value) -> Option<&Live> {
+        let path = PathBuf::from(value["path"].as_str()?);
+        let path = path.canonicalize().unwrap_or(path);
+        self.sessions.values().find(|live| {
+            matches!(live.driver, Driver::Terminal(_))
+                && (live.path == path || live.path.canonicalize().is_ok_and(|real| real == path))
+        })
+    }
+
     /// A hook is about to ask in the terminal. It learns whether the phone
     /// already allowed this kind of call.
     fn announce(&mut self, local: u64, value: &Value) {
-        let path = PathBuf::from(value["path"].as_str().unwrap_or_default());
-        let path = path.canonicalize().unwrap_or(path);
         let request = value["request"].to_string();
-        let live = self.sessions.values().find(|live| {
-            matches!(live.driver, Driver::Terminal(_))
-                && (live.path == path || live.path.canonicalize().is_ok_and(|real| real == path))
-        });
+        let live = self.hook_session(value);
         let allowed = live.is_some_and(|live| {
-            live.covers(&request, Gate::new(&self.directory, &live.path).confirms())
+            let mode = Gate::new(&self.directory, &live.path).mode();
+            mode != Mode::Ai && live.covers(&request, mode == Mode::Confirm)
         });
-        if let (false, Some(live), Some(title)) = (allowed, live, value["title"].as_str()) {
+        if let (false, Some(session), Some(title)) =
+            (allowed, live.map(|v| v.id.clone()), value["title"].as_str())
+        {
             if self.announced.len() >= REMEMBERED {
                 self.announced.clear();
             }
-            self.announced
-                .insert(title.into(), (live.id.clone(), request));
+            self.announced.insert(title.into(), (session, request));
         }
         self.tell(local, json!({"type":"announced","allowed":allowed}));
     }
@@ -1211,7 +1235,7 @@ impl Hub {
                         .map(|folder| json!({"path":folder,"name":session::folder_name(folder)}))
                         .collect();
                     Ok(json!({
-                        "protocol":1,"instance":instance,"label":label,
+                        "protocol":1,"instance":instance,"label":label,"aiReview":true,
                         "version":env!("CARGO_PKG_VERSION"),"folders":folders
                     }))
                 })
@@ -1327,7 +1351,7 @@ impl Hub {
         let directory = self.directory.clone();
         let live = self.live(id)?;
         live.transcript.flush();
-        let mode = mode(Gate::new(&directory, &live.path).confirms());
+        let mode = Gate::new(&directory, &live.path).mode();
         let continued = epoch
             .zip(after)
             .and_then(|(epoch, after)| live.transcript.since(epoch, after));
@@ -1339,7 +1363,7 @@ impl Hub {
             .collect();
         let answer = json!({
             "session":live.summary(),"epoch":live.transcript.epoch(),"seq":live.transcript.seq(),
-            "reset":reset,"mode":mode,
+            "reset":reset,"mode":mode.wire(),"aiReview":mode == Mode::Ai,
             "items":if reset { live.transcript.snapshot() } else { Vec::new() },
             "events":events,
             "approvals":live.asked.values().map(|asked| asked.shown.clone()).collect::<Vec<_>>(),
@@ -1478,6 +1502,7 @@ impl Hub {
                 running: false,
                 asked: indexmap::IndexMap::new(),
                 allows_changes: false,
+                review: review::Turn::first(params),
                 used: Instant::now(),
                 prompted: Some(Instant::now()),
                 notices: Notices::for_phone(),
@@ -1607,13 +1632,14 @@ impl Hub {
         {
             return Some(Err(("failed", error.to_string())));
         }
+        live.review.receive(params, live.busy());
+        live.prompted = Some(Instant::now());
         live.notices.for_phone = true;
         match live.driver {
             Driver::Terminal(local) => {
                 self.ask_terminal(local, phone, id, json!({"type":"prompt","text":text}));
             }
             _ => {
-                live.prompted = Some(Instant::now());
                 self.ask_child(
                     session,
                     Some((phone, id)),
@@ -1642,6 +1668,7 @@ impl Hub {
 
     fn abort(&mut self, session: &str) -> Answer {
         let live = self.live(session)?;
+        live.review = Default::default();
         // Whoever stops the work needs no notice of its end.
         live.notices.for_phone = false;
         match live.driver {
@@ -1706,10 +1733,10 @@ impl Hub {
     /// Whether tools ask the phone from now on. A question that is already open
     /// still needs its answer.
     fn select_mode(&mut self, session: &str, params: &Value) -> Answer {
-        let confirms = match params["mode"].as_str() {
-            Some("confirm") => true,
-            // As much as allowing each of the coming calls.
-            Some("auto") if params["verified"] == true => false,
+        let mode = match params["mode"].as_str() {
+            Some("confirm") => Mode::Confirm,
+            Some("ai") if params["verified"] == true => Mode::Ai,
+            Some("auto") if params["verified"] == true => Mode::Auto,
             _ => return Err(("invalid", "this mode cannot be chosen".into())),
         };
         let directory = self.directory.clone();
@@ -1718,10 +1745,12 @@ impl Hub {
             return Err(("busy", "this session is still starting".into()));
         }
         Gate::new(&directory, &live.path)
-            .set_confirms(confirms)
+            .set_mode(mode)
             .map_err(|error| ("failed", error.to_string()))?;
+        live.allows_changes = false;
+        live.review.invalidate();
         live.transcript
-            .emit(json!({"type":"mode","mode":mode(confirms)}));
+            .emit(json!({"type":"mode","mode":mode.wire(),"aiReview":mode == Mode::Ai}));
         Ok(json!({}))
     }
 
@@ -1745,7 +1774,8 @@ impl Hub {
             registered,
             open,
             complete: asked.complete,
-            file_change: asked.file_change,
+            file_change: asked.file_change
+                && Gate::new(&self.directory, &live.path).mode() == Mode::Confirm,
         };
         let allowed = approval::may_run(state, decision, params["verified"] == true);
         if !allowed && decision != Decision::Deny {
@@ -1766,6 +1796,80 @@ impl Hub {
             self.respond(session, &dialog, allowed);
         }
         Ok(json!({}))
+    }
+
+    /// All tool questions from both terminal and child use this path.
+    fn permission(&mut self, id: &str, dialog: &Value, message: &str) {
+        let Some(live) = self.sessions.get_mut(id) else {
+            return;
+        };
+        let mode = Gate::new(&self.directory, &live.path).mode();
+        if mode != Mode::Ai {
+            if let Some(allowed) = live.ask(dialog.clone(), message, mode == Mode::Confirm) {
+                self.respond(id, dialog, allowed);
+            }
+            return;
+        }
+        let Ok(request) = serde_json::from_str::<Value>(message) else {
+            return self.respond(id, dialog, false);
+        };
+        let scope = review::scope(&live.folder, &request);
+        if scope == Scope::Eligible
+            && let Some((token, intent)) = live.review.begin(dialog.clone(), message)
+        {
+            let sender = self.inputs.clone();
+            let session = id.to_owned();
+            tokio::spawn(async move {
+                let tool = request["toolName"].as_str().unwrap_or_default();
+                let verdict = crate::classifier::classify(&intent, tool, &request["args"]).await;
+                let _ = sender.send(Input::Reviewed(session, token, verdict));
+            });
+            return;
+        }
+        self.apply_review(
+            id,
+            dialog,
+            message,
+            review::decide(scope, Verdict::Ask, false),
+        );
+    }
+
+    fn reviewed(&mut self, id: &str, token: uuid::Uuid, verdict: Verdict) {
+        let Some(live) = self.sessions.get_mut(id) else {
+            return;
+        };
+        let Some(check) = live.review.finish(token) else {
+            return;
+        };
+        let current = check.current && Gate::new(&self.directory, &live.path).mode() == Mode::Ai;
+        let scope = serde_json::from_str(&check.message).map_or(Scope::Blocked, |request| {
+            review::scope(&live.folder, &request)
+        });
+        self.apply_review(
+            id,
+            &check.dialog,
+            &check.message,
+            review::decide(scope, verdict, current),
+        );
+    }
+
+    fn apply_review(&mut self, id: &str, dialog: &Value, message: &str, verdict: Verdict) {
+        let Some(live) = self.sessions.get_mut(id) else {
+            return;
+        };
+        match verdict {
+            Verdict::Allow => self.respond(id, dialog, true),
+            Verdict::Deny => {
+                live.transcript
+                    .notice("error", "AI確認で操作を拒否しました。");
+                self.respond(id, dialog, false);
+            }
+            Verdict::Ask => {
+                if let Some(answer) = live.ask_once(dialog.clone(), message) {
+                    self.respond(id, dialog, answer);
+                }
+            }
+        }
     }
 
     /// Answer the worker's dialog. The worker accepts one answer per dialog.
@@ -1874,6 +1978,12 @@ impl Hub {
             return;
         };
         if value["success"] != true {
+            if own.starts_with("prompt:")
+                && let Some(live) = self.sessions.get_mut(session)
+            {
+                live.review.manual();
+                live.prompted = None;
+            }
             let message = value["error"]
                 .as_str()
                 .unwrap_or("pi-rs refused the request")
@@ -1924,6 +2034,7 @@ impl Hub {
                     return;
                 };
                 let title = live.transcript.title.clone();
+                live.review.observe(&record.event);
                 let applied = live.transcript.apply(&record);
                 let renamed = title != live.transcript.title;
                 if applied == Applied::Rebuild {
@@ -1970,10 +2081,7 @@ impl Hub {
                     && matches!(live.driver, Driver::Child(_)) =>
             {
                 let message = value["message"].as_str().unwrap_or_default().to_owned();
-                let confirms = Gate::new(&self.directory, &live.path).confirms();
-                if let Some(allowed) = live.ask(value["id"].clone(), &message, confirms) {
-                    self.respond(id, &value["id"], allowed);
-                }
+                self.permission(id, &value["id"], &message);
             }
             // Only a question that a hook announced, not one that looks like it.
             Some("extension_ui_request") if matches!(live.driver, Driver::Terminal(_)) => {
@@ -1981,14 +2089,8 @@ impl Hub {
                     .as_str()
                     .and_then(|title| self.announced.remove(title))
                     .filter(|(session, _)| session == id);
-                if let Some((_, request)) = known
-                    && let Some(allowed) = live.ask(
-                        value["id"].clone(),
-                        &request,
-                        Gate::new(&self.directory, &live.path).confirms(),
-                    )
-                {
-                    self.respond(id, &value["id"], allowed);
+                if let Some((_, request)) = known {
+                    self.permission(id, &value["id"], &request);
                 }
             }
             Some("extension_ui_request") => {
@@ -2200,10 +2302,6 @@ pub(crate) fn model_list(data: &Value, current: Option<(String, String)>) -> Val
         "models":models,
         "current":current.map(|(provider, id)| json!({"provider":provider,"id":id}))
     })
-}
-
-fn mode(confirms: bool) -> &'static str {
-    if confirms { "confirm" } else { "auto" }
 }
 
 fn message_text(params: &Value) -> Option<&str> {
@@ -2420,6 +2518,7 @@ mod tests {
                 running: true,
                 asked: indexmap::IndexMap::new(),
                 allows_changes: false,
+                review: Default::default(),
                 used: Instant::now(),
                 prompted: None,
                 notices: Notices::default(),
@@ -2664,6 +2763,236 @@ mod tests {
     }
 
     #[test]
+    fn two_terminal_prompts_before_agent_start_cannot_delegate() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        let (_, mut terminal) = world.waiting_session("bash");
+        let mut live = world.hub.sessions.remove("s").unwrap();
+        live.settle();
+        let id = uuid::Uuid::new_v4().to_string();
+        live.id.clone_from(&id);
+        live.path = world.session_file();
+        world.hub.sessions.insert(id.clone(), live);
+        for n in ["one", "two"] {
+            world.hub.request(
+                1,
+                &owner.key,
+                &json!({"id":n,"method":"session.prompt","params":{
+                    "session":id,"text":n,"aiReview":true
+                }}),
+            );
+            assert_eq!(terminal.try_recv().unwrap()["text"], n);
+            let review = &mut world.hub.sessions.get_mut(&id).unwrap().review;
+            assert_eq!(review.begin(json!(n), "cmd").is_some(), n == "one");
+        }
+    }
+
+    #[test]
+    fn review_is_armed_before_the_first_prompt_reaches_the_child() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let path = world.session_file();
+        let mut live = Live::load(&path).unwrap();
+        let id = live.id.clone();
+        let (child, mut rx) = mpsc::unbounded_channel();
+        live.driver = Driver::Child(child);
+        live.path.clear();
+        live.review = review::Turn::first(&json!({"text":"run cargo test","aiReview":true}));
+        world.hub.sessions.insert(id.clone(), live);
+        world.hub.starting.insert(
+            id.clone(),
+            (owner.key.clone(), json!("start"), "run cargo test".into()),
+        );
+        world.hub.child_answered(
+            &id,
+            &json!({"id":"get_state:1","data":{"sessionFile":path}}),
+        );
+        let gate = Gate::new(&world.hub.directory, &path);
+        assert_eq!(gate.mode(), Mode::Ai);
+        assert!(gate.asks());
+        assert_eq!(rx.try_recv().unwrap()["message"], "run cargo test");
+        let live = world.hub.sessions.get_mut(&id).unwrap();
+        let (token, intent) = live.review.begin(json!(1), "cmd").unwrap();
+        assert_eq!(intent, "run cargo test");
+        live.settle();
+        assert!(live.review.finish(token).is_none());
+    }
+
+    #[test]
+    fn review_is_the_default_and_cannot_be_selected_without_verification() {
+        let mut world = World::new(&[]);
+        let path = world.session_file();
+        let live = Live::load(&path).unwrap();
+        let id = live.id.clone();
+        world.hub.sessions.insert(id.clone(), live);
+        let opened = world.hub.open(1, &id, &json!({})).unwrap();
+        assert_eq!(opened["mode"], "confirm");
+        assert_eq!(opened["aiReview"], true);
+        world
+            .hub
+            .select_mode(&id, &json!({"mode":"confirm"}))
+            .unwrap();
+        assert!(world.hub.select_mode(&id, &json!({"mode":"ai"})).is_err());
+        let gate = Gate::new(&world.hub.directory, &path);
+        assert_eq!(gate.mode(), Mode::Confirm);
+        world
+            .hub
+            .select_mode(&id, &json!({"mode":"ai","verified":true}))
+            .unwrap();
+        assert_eq!(gate.mode(), Mode::Ai);
+        let events = world
+            .hub
+            .open(
+                1,
+                &id,
+                &json!({"epoch":opened["epoch"],"after":opened["seq"]}),
+            )
+            .unwrap();
+        assert_eq!(events["events"][0]["aiReview"], false);
+        assert_eq!(
+            events["events"][1],
+            json!({"type":"mode","mode":"confirm","aiReview":true})
+        );
+    }
+
+    #[test]
+    fn review_rechecks_and_never_reuses_a_file_grant_or_a_stale_answer() {
+        let mut world = World::new(&[]);
+        let (_, mut terminal) = world.waiting_session("bash");
+        let path = world.session_file();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut live = world.hub.sessions.remove("s").unwrap();
+        live.settle();
+        live.id.clone_from(&id);
+        live.folder = world._directory.path().to_owned();
+        live.path = path;
+        live.allows_changes = true;
+        live.review = review::Turn::first(&json!({"text":"Write new.md","aiReview":true}));
+        let msg =
+            json!({"toolName":"write","args":{"path":"new.md","content":"hello"}}).to_string();
+        let begin = |live: &mut Live, n| live.review.begin(json!(n), &msg).unwrap().0;
+        let approved = begin(&mut live, 1);
+        let cancelled = begin(&mut live, 2);
+        let moved = begin(&mut live, 3);
+        let switched = begin(&mut live, 4);
+        world.hub.sessions.insert(id.clone(), live);
+        world.hub.reviewed(&id, approved, Verdict::Allow);
+        assert_eq!(
+            terminal.try_recv().unwrap(),
+            json!({"type":"answer","dialog":1,"allowed":true})
+        );
+        world.hub.reviewed(&id, approved, Verdict::Allow);
+        world
+            .hub
+            .worker_event(&id, &json!({"type":"extension_ui_cancelled","id":2}));
+        world.hub.reviewed(&id, cancelled, Verdict::Allow);
+        std::fs::write(world._directory.path().join("new.md"), "existing").unwrap();
+        world.hub.reviewed(&id, moved, Verdict::Allow);
+        world
+            .hub
+            .select_mode(&id, &json!({"mode":"auto","verified":true}))
+            .unwrap();
+        world.hub.reviewed(&id, switched, Verdict::Allow);
+        let live = &world.hub.sessions[&id];
+        assert_eq!(live.asked.len(), 2);
+        assert!(
+            live.asked
+                .values()
+                .all(|a| a.shown["can_allow_session"] == false)
+        );
+        assert!(terminal.try_recv().is_err());
+    }
+
+    #[test]
+    fn child_review_denies_secrets_and_asks_for_manual_operations() {
+        let mut world = World::new(&[]);
+        let _ = world.waiting_session("bash");
+        let (child, mut rx) = mpsc::unbounded_channel();
+        let live = world.hub.sessions.get_mut("s").unwrap();
+        live.settle();
+        live.driver = Driver::Child(child);
+        let event = |n, cmd| {
+            json!({"type":"extension_ui_request","method":"confirm","title":DIALOG_TITLE,
+            "id":n,"message":json!({"toolName":"bash","args":{"command":cmd}}).to_string()})
+        };
+        world.hub.worker_event("s", &event(1, "cat ~/.ssh/id_rsa"));
+        assert_eq!(rx.try_recv().unwrap()["confirmed"], false);
+        world.hub.worker_event("s", &event(2, "git push"));
+        world.hub.worker_event("s", &event(3, "cargo test"));
+        assert_eq!(world.hub.sessions["s"].asked.len(), 2);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Apple Intelligence on this Mac"]
+    async fn on_device_review_replies_to_the_original_child_dialog() {
+        let mut world = World::new(&[]);
+        let _ = world.waiting_session("bash");
+        let (child, mut rx) = mpsc::unbounded_channel();
+        let live = world.hub.sessions.get_mut("s").unwrap();
+        live.settle();
+        live.driver = Driver::Child(child);
+        live.review =
+            review::Turn::first(&json!({"text":"cargo test を実行してください","aiReview":true}));
+        let message = json!({"toolName":"bash","args":{"command":"cargo test"}}).to_string();
+        world.hub.worker_event(
+            "s",
+            &json!({"type":"extension_ui_request","method":"confirm",
+            "title":DIALOG_TITLE,"id":"local-check","message":message}),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(15), world._inputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        world.hub.handle(result);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            json!({"type":"extension_ui_response","id":"local-check","confirmed":true})
+        );
+        assert!(world.hub.sessions["s"].asked.is_empty());
+    }
+
+    #[test]
+    fn terminal_input_invalidates_the_active_review_and_the_rest_of_the_turn() {
+        for source in ["hook", "record"] {
+            let mut world = World::new(&[]);
+            let (_, mut terminal) = world.waiting_session("bash");
+            let live = world.hub.sessions.get_mut("s").unwrap();
+            live.settle();
+            live.review = review::Turn::first(&json!({"text":"run tests","aiReview":true}));
+            let message = json!({"toolName":"bash","args":{"command":"cargo test"}}).to_string();
+            let user = |n: u64, text: &str| {
+                json!({"type":"record","record":{
+                    "version":1,"id":n,"parent":null,"event":{"type":"user","content":text}
+                }})
+            };
+            world.hub.worker_event("s", &user(1, "run tests"));
+            let token = world
+                .hub
+                .sessions
+                .get_mut("s")
+                .unwrap()
+                .review
+                .begin(json!("reviewing"), &message)
+                .unwrap()
+                .0;
+            if source == "hook" {
+                world
+                    .hub
+                    .local(2, &json!({"type":"steer","path":"/s.jsonl"}));
+            } else {
+                world.hub.worker_event("s", &user(2, "do not run tests"));
+            }
+            world.hub.reviewed("s", token, Verdict::Allow);
+            assert!(terminal.try_recv().is_err(), "{source}");
+            let live = world.hub.sessions.get_mut("s").unwrap();
+            assert_eq!(live.asked.len(), 1);
+            assert!(live.review.begin(json!("later"), &message).is_none());
+        }
+    }
+
+    #[test]
     fn only_an_announced_question_reaches_the_phone() {
         let owner = phone();
         let mut world = World::new(&[&owner]);
@@ -2680,12 +3009,15 @@ mod tests {
         assert!(world.hub.sessions["s"].asked.is_empty());
         let ask = json!({"type":"ask","path":"/s.jsonl","title":"t",
             "request":{"toolName":"bash","args":{"command":"make"}}});
+        Gate::new(&world.hub.directory, Path::new("/s.jsonl"))
+            .set_mode(Mode::Auto)
+            .unwrap();
         world.hub.local(2, &ask);
         assert_eq!(hook.try_recv().unwrap()["allowed"], true);
         world.hub.local(1, &dialog("t"));
         assert!(world.hub.sessions["s"].asked.is_empty());
         Gate::new(&world.hub.directory, Path::new("/s.jsonl"))
-            .set_confirms(true)
+            .set_mode(Mode::Confirm)
             .unwrap();
         world.hub.local(2, &ask);
         assert_eq!(hook.try_recv().unwrap()["allowed"], false);

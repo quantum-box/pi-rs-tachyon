@@ -34,16 +34,19 @@ fn release(version: &str) -> Vec<u64> {
         .collect()
 }
 
+fn needs_upgrade(status: &Value) -> bool {
+    let running = release(status["version"].as_str().unwrap_or_default());
+    let installed = release(env!("CARGO_PKG_VERSION"));
+    running < installed || (running == installed && status["aiReview"] != true)
+}
+
 /// Start the background process unless it runs, and connect to it. An idle
 /// one from an older release makes way.
 pub(crate) fn reach(directory: &Path) -> Result<UnixStream> {
     let older = crate::cli::exchange(&json!({"type":"status"}))
         .ok()
         .flatten()
-        .is_some_and(|answer| {
-            release(answer["version"].as_str().unwrap_or_default())
-                < release(env!("CARGO_PKG_VERSION"))
-        });
+        .is_some_and(|answer| needs_upgrade(&answer));
     let replaced = older
         && crate::cli::exchange(&json!({"type":"replace"}))
             .ok()
@@ -305,7 +308,12 @@ mod tests {
     }
 
     #[test]
-    fn only_a_newer_release_replaces_the_background_process() {
+    fn replace_an_older_or_pre_review_hub_but_never_downgrade() {
+        assert!(needs_upgrade(&json!({"version":env!("CARGO_PKG_VERSION")})));
+        assert!(!needs_upgrade(
+            &json!({"version":env!("CARGO_PKG_VERSION"),"aiReview":true})
+        ));
+        assert!(!needs_upgrade(&json!({"version":"9999.0.0"})));
         assert!(release("0.9.10") < release("0.10.0"));
         assert!(release("1.2.3") >= release("1.2.3"));
         assert!(release("1.2.3-dev") >= release("1.2.3"));

@@ -43,6 +43,7 @@ pub(crate) struct Live {
     pub asked: IndexMap<String, Asked>,
     /// The person allowed all file changes of this session.
     pub allows_changes: bool,
+    pub review: crate::review::Turn,
     pub used: Instant,
     /// A message was handed over and its run has not been reported yet.
     pub prompted: Option<Instant>,
@@ -69,6 +70,7 @@ impl Live {
             running: false,
             asked: IndexMap::new(),
             allows_changes: false,
+            review: Default::default(),
             used: Instant::now(),
             prompted: None,
             notices: Default::default(),
@@ -131,12 +133,27 @@ impl Live {
     /// Record a permission dialog. Returns the answer when none is needed.
     /// `confirms` is whether the person chose to confirm in this session.
     pub fn ask(&mut self, dialog: Value, message: &str, confirms: bool) -> Option<bool> {
+        self.permission(dialog, message, confirms, true)
+    }
+
+    /// A review fallback can only be approved once, even after switching modes.
+    pub fn ask_once(&mut self, dialog: Value, message: &str) -> Option<bool> {
+        self.permission(dialog, message, true, false)
+    }
+
+    fn permission(
+        &mut self,
+        dialog: Value,
+        message: &str,
+        confirms: bool,
+        session_grant: bool,
+    ) -> Option<bool> {
         let Ok(request) = serde_json::from_str::<Value>(message) else {
             return Some(false);
         };
         let tool = request["toolName"].as_str().unwrap_or("tool").to_owned();
         let args = &request["args"];
-        let file_change = self.changes_only_a_file(&tool, args);
+        let file_change = session_grant && self.changes_only_a_file(&tool, args);
         if approval::runs_unasked(confirms, file_change, self.allows_changes) {
             return Some(true);
         }
@@ -182,6 +199,7 @@ impl Live {
     }
 
     pub fn close_dialog(&mut self, dialog: &Value, decision: &str, by: &str) {
+        self.review.cancel(dialog);
         let id = self
             .asked
             .iter()
@@ -194,6 +212,7 @@ impl Live {
 
     /// The run ended, or whatever advanced the session went away.
     pub fn settle(&mut self) {
+        self.review = Default::default();
         let open: Vec<String> = self.asked.keys().cloned().collect();
         for id in open {
             self.close(&id, "expired", "system");
@@ -221,7 +240,7 @@ fn resolve(folder: &Path, path: &str) -> Option<PathBuf> {
 /// Whether a write stays among the files the person allowed changes to. Links
 /// are followed. Git's own directory can hold programs, so it is not covered.
 /// `edit` also tries other spellings of a name, so each of them must stay.
-fn inside(folder: &Path, path: &str) -> bool {
+pub(crate) fn inside(folder: &Path, path: &str) -> bool {
     pi_rs_file_url::tool_spellings(path)
         .iter()
         .all(|spelling| stays_inside(folder, spelling))
@@ -545,6 +564,7 @@ mod tests {
             running: true,
             asked: IndexMap::new(),
             allows_changes: false,
+            review: Default::default(),
             used: Instant::now(),
             prompted: None,
             notices: Default::default(),
