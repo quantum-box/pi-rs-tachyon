@@ -342,17 +342,77 @@ pub(crate) fn spawn(
     resume: bool,
     lines: impl Fn(Option<Value>) + Send + Sync + 'static,
 ) -> Result<mpsc::UnboundedSender<Value>> {
-    let mut command = tokio::process::Command::new(pi);
-    command
+    let session = if resume {
+        vec![format!("--resume={id}")]
+    } else {
+        vec!["--session-id".into(), id.into()]
+    };
+    run(pi, folder, &session, lines)
+}
+
+/// How long pi may take to start and ask its providers for their models.
+const LISTING: Duration = Duration::from_secs(45);
+
+/// What a new session in `folder` could use: pi's list of models, and the
+/// provider and id of its default. The process that tells keeps no session.
+pub(crate) async fn folder_models(
+    pi: &Path,
+    folder: &Path,
+) -> std::result::Result<(Value, Option<(String, String)>), String> {
+    let (said, mut lines) = mpsc::unbounded_channel();
+    // Dropping it ends the process.
+    let commands = run(pi, folder, &["--no-session".into()], move |value| {
+        let _ = said.send(value);
+    })
+    .map_err(|error| error.to_string())?;
+    for command in ["get_state", "get_available_models"] {
+        let _ = commands.send(json!({"id":command,"type":command}));
+    }
+    let answers = async {
+        let mut current = None;
+        while let Some(Some(value)) = lines.recv().await {
+            if value["type"] == NEVER_STARTED {
+                let reason = value["reason"].as_str().unwrap_or_default();
+                return Err(format!("pi did not start: {reason}"));
+            }
+            match value["id"].as_str() {
+                Some("get_state") => {
+                    let model = &value["data"]["model"];
+                    current = model["provider"]
+                        .as_str()
+                        .zip(model["id"].as_str())
+                        .map(|(provider, id)| (provider.to_owned(), id.to_owned()));
+                }
+                Some("get_available_models") if value["success"] == true => {
+                    return Ok((value["data"].clone(), current));
+                }
+                Some("get_available_models") => {
+                    return Err(value["error"]
+                        .as_str()
+                        .unwrap_or("pi-rs could not list its models")
+                        .to_owned());
+                }
+                _ => {}
+            }
+        }
+        Err("pi-rs stopped before it answered".into())
+    };
+    tokio::time::timeout(LISTING, answers)
+        .await
+        .unwrap_or_else(|_| Err("pi-rs did not list its models in time".into()))
+}
+
+fn run(
+    pi: &Path,
+    folder: &Path,
+    session: &[String],
+    lines: impl Fn(Option<Value>) + Send + Sync + 'static,
+) -> Result<mpsc::UnboundedSender<Value>> {
+    let mut child = tokio::process::Command::new(pi)
         .env(crate::hooks::CHILD_ENV, "1")
         .args(["--mode", "rpc", "--acp-permissions", "--workspace"])
-        .arg(folder);
-    if resume {
-        command.arg(format!("--resume={id}"));
-    } else {
-        command.arg("--session-id").arg(id);
-    }
-    let mut child = command
+        .arg(folder)
+        .args(session)
         .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -770,5 +830,35 @@ mod tests {
             json!({"type":NEVER_STARTED,"reason":"No version is set"})
         );
         assert!(lines.recv().await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_tells_its_models_without_a_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let pi = folder.path().join("pi");
+        let answer = |works: bool| {
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *--no-session*) ;; *) exit 1;; esac\nread a\nread b\n\
+                 echo '{}'\necho '{}'\ncat >/dev/null\n",
+                json!({"id":"get_state","success":true,
+                    "data":{"model":{"provider":"ollama","id":"alpha"}}}),
+                json!({"id":"get_available_models","success":works,"error":"no route",
+                    "data":{"models":[{"provider":"ollama","id":"beta"}]}}),
+            )
+        };
+        for works in [true, false] {
+            std::fs::write(&pi, answer(works)).unwrap();
+            std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let listed = folder_models(&pi, folder.path()).await;
+            if works {
+                let (models, current) = listed.unwrap();
+                assert_eq!(models["models"][0]["id"], "beta");
+                assert_eq!(current, Some(("ollama".into(), "alpha".into())));
+            } else {
+                assert_eq!(listed.unwrap_err(), "no route");
+            }
+        }
     }
 }

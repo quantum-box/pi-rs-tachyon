@@ -98,6 +98,16 @@ struct Request {
     steer: Option<String>,
 }
 
+/// What a new session does once its process is ready.
+struct Starting {
+    phone: String,
+    id: Value,
+    text: String,
+    /// The model the phone chose, until the process uses it.
+    model: Option<(String, String)>,
+    mode: Mode,
+}
+
 /// A phone's request that waits until the session has one clear owner.
 struct Later {
     phone: String,
@@ -145,8 +155,8 @@ struct Hub {
     announced: HashMap<String, (String, String)>,
     /// The pi-rs of the last terminal; it also runs sessions for the phone.
     pi: PathBuf,
-    /// First messages of new sessions: phone, request, text.
-    starting: HashMap<String, (String, Value, String)>,
+    /// First messages of new sessions, by session.
+    starting: HashMap<String, Starting>,
     later: HashMap<String, Vec<Later>>,
     /// Terminals may still be on their way to this process.
     waits_for_terminals: Instant,
@@ -1200,6 +1210,7 @@ impl Hub {
     ) -> Option<Answer> {
         let session = params["session"].as_str().unwrap_or_default().to_owned();
         if matches!(method, "session.prompt" | "models.list" | "session.model")
+            && !session.is_empty()
             && self.must_wait(&session)
         {
             self.later.entry(session).or_default().push(Later {
@@ -1235,7 +1246,7 @@ impl Hub {
                         .map(|folder| json!({"path":folder,"name":session::folder_name(folder)}))
                         .collect();
                     Ok(json!({
-                        "protocol":1,"instance":instance,"label":label,"aiReview":true,
+                        "protocol":1,"instance":instance,"label":label,"aiReview":true,"createOptions":true,
                         "version":env!("CARGO_PKG_VERSION"),"folders":folders
                     }))
                 })
@@ -1281,6 +1292,7 @@ impl Hub {
             "session.create" => self.create(phone, id, params),
             "session.prompt" => self.prompt(phone, id, &session, params),
             "session.abort" => Some(self.abort(&session)),
+            "models.list" if session.is_empty() => self.folder_models(phone, id, params),
             "models.list" => self.models(phone, id, &session),
             "session.model" => self.select_model(phone, id, &session, params),
             "session.mode" => Some(self.select_mode(&session, params)),
@@ -1475,14 +1487,22 @@ impl Hub {
                 "commands that start with / run on the Mac only".into(),
             )));
         }
-        // Only folders this Mac already uses with pi-rs.
-        let catalog = self.catalog.clone();
-        let known = tokio::task::block_in_place(|| {
-            sessions(&catalog)
-                .iter()
-                .any(|known| known.folder == folder)
-        });
-        if !known || !folder.is_dir() {
+        let model = match &params["model"] {
+            Value::Null => None,
+            model => match (model["provider"].as_str(), model["id"].as_str()) {
+                (Some(provider), Some(id)) => Some((provider.to_owned(), id.to_owned())),
+                _ => return Some(Err(("invalid", "choose a model".into()))),
+            },
+        };
+        let mode = match params["mode"].as_str() {
+            // Review is the default, so it needs no verification here.
+            None if params["mode"].is_null() => Mode::Ai,
+            Some("ai") => Mode::Ai,
+            Some("confirm") => Mode::Confirm,
+            Some("auto") if params["verified"] == true => Mode::Auto,
+            _ => return Some(Err(("invalid", "this mode cannot be chosen".into()))),
+        };
+        if !self.uses(&folder) {
             return Some(Err(("not_found", "this folder is not available".into())));
         }
         let session = uuid::Uuid::new_v4().to_string();
@@ -1510,10 +1530,101 @@ impl Hub {
         );
         self.ask_child(&session, None, json!({"type":"get_state"}));
         // The first message waits until the session's file is known to ask.
-        let first = (phone.to_owned(), id.clone(), text.to_owned());
+        let first = Starting {
+            phone: phone.to_owned(),
+            id: id.clone(),
+            text: text.to_owned(),
+            model,
+            mode,
+        };
         self.starting.insert(session, first);
         self.sessions_changed();
         None
+    }
+
+    /// Only folders this Mac already uses with pi-rs.
+    fn uses(&self, folder: &Path) -> bool {
+        let catalog = self.catalog.clone();
+        folder.is_dir()
+            && tokio::task::block_in_place(|| {
+                sessions(&catalog)
+                    .iter()
+                    .any(|known| known.folder == folder)
+            })
+    }
+
+    /// The models a new session in this folder could use, and its default.
+    fn folder_models(&self, phone: &str, id: &Value, params: &Value) -> Option<Answer> {
+        let folder = PathBuf::from(params["folder"].as_str().unwrap_or_default());
+        if !self.uses(&folder) {
+            return Some(Err(("not_found", "this folder is not available".into())));
+        }
+        let (inputs, pi) = (self.inputs.clone(), self.pi.clone());
+        let (phone, id) = (phone.to_owned(), id.clone());
+        tokio::spawn(async move {
+            let answer = session::folder_models(&pi, &folder)
+                .await
+                .map(|(models, current)| model_list(&models, current))
+                .map_err(|error| ("failed", error));
+            let _ = inputs.send(Input::Finished { phone, id, answer });
+        });
+        None
+    }
+
+    /// Hand a new session its first message, after the model it should use.
+    fn begin(&mut self, session: &str) {
+        let Some(first) = self.starting.get_mut(session) else {
+            return;
+        };
+        let current = self
+            .sessions
+            .get(session)
+            .and_then(|live| live.transcript.model.clone());
+        if let Some((provider, model)) = first.model.take()
+            && current != Some((provider.clone(), model.clone()))
+        {
+            self.ask_child(
+                session,
+                None,
+                json!({"type":"set_model","provider":provider,"modelId":model}),
+            );
+            return;
+        }
+        if let Some(first) = self.starting.remove(session) {
+            if let Some(live) = self.sessions.get_mut(session) {
+                live.prompted = Some(Instant::now());
+            }
+            self.ask_child(
+                session,
+                Some((&first.phone, &first.id)),
+                json!({"type":"prompt","message":first.text}),
+            );
+        }
+    }
+
+    /// The first message must not run on another model than the chosen one.
+    fn model_chosen(&mut self, session: &str, value: &Value) {
+        if value["success"] == true {
+            if let Some(live) = self.sessions.get_mut(session)
+                && let (Some(provider), Some(id)) = (
+                    value["data"]["provider"].as_str(),
+                    value["data"]["id"].as_str(),
+                )
+            {
+                live.transcript.select_model(provider, id);
+            }
+            return self.begin(session);
+        }
+        if let Some(first) = self.starting.remove(session) {
+            let reason = value["error"]
+                .as_str()
+                .unwrap_or("this model cannot be used")
+                .to_owned();
+            self.answer(&first.phone, &first.id, Err(("failed", reason)));
+        }
+        // Nothing was said in it. Letting go of the child ends it.
+        self.sessions.remove(session);
+        self.sessions_changed();
     }
 
     fn spawn(&self, id: &str, folder: &Path, resume: bool) -> Result<mpsc::UnboundedSender<Value>> {
@@ -1926,8 +2037,9 @@ impl Hub {
             .extract_if(|_, request| request.session == session)
             .map(|(_, request)| request)
             .collect();
-        if let Some((phone, id, _)) = self.starting.remove(session) {
-            self.answer(&phone, &id, Err(("failed", reason.to_owned())));
+        if let Some(first) = self.starting.remove(session) {
+            let answer = Err(("failed", reason.to_owned()));
+            self.answer(&first.phone, &first.id, answer);
         }
         for request in lost {
             let answer = Err(("failed", reason.to_owned()));
@@ -1943,8 +2055,13 @@ impl Hub {
                 let ready = match value["data"]["sessionFile"].as_str() {
                     Some(path) => {
                         live.path = path.into();
-                        Gate::new(&self.directory, &live.path)
-                            .phone_speaks(None)
+                        let gate = Gate::new(&self.directory, &live.path);
+                        let mode = self.starting.get(session).map(|first| first.mode);
+                        gate.phone_speaks(None)
+                            .and_then(|()| match mode {
+                                None | Some(Mode::Ai) => Ok(()),
+                                Some(mode) => gate.set_mode(mode),
+                            })
                             .map_err(|error| error.to_string())
                     }
                     None => Err("pi-rs did not start a session".into()),
@@ -1958,14 +2075,12 @@ impl Hub {
                 if ready.is_err() {
                     live.driver = Driver::Closing;
                 }
-                if let Some((phone, id, text)) = self.starting.remove(session) {
-                    match ready {
-                        Ok(()) => self.ask_child(
-                            session,
-                            Some((&phone, &id)),
-                            json!({"type":"prompt","message":text}),
-                        ),
-                        Err(error) => self.answer(&phone, &id, Err(("failed", error))),
+                match ready {
+                    Ok(()) => self.begin(session),
+                    Err(error) => {
+                        if let Some(first) = self.starting.remove(session) {
+                            self.answer(&first.phone, &first.id, Err(("failed", error)));
+                        }
                     }
                 }
             }
@@ -1975,6 +2090,9 @@ impl Hub {
             phone, id: request, ..
         }) = self.asked.remove(own)
         else {
+            if own.starts_with("set_model:") && self.starting.contains_key(session) {
+                self.model_chosen(session, value);
+            }
             return;
         };
         if value["success"] != true {
@@ -2802,7 +2920,13 @@ mod tests {
         world.hub.sessions.insert(id.clone(), live);
         world.hub.starting.insert(
             id.clone(),
-            (owner.key.clone(), json!("start"), "run cargo test".into()),
+            Starting {
+                phone: owner.key.clone(),
+                id: json!("start"),
+                text: "run cargo test".into(),
+                model: None,
+                mode: Mode::Ai,
+            },
         );
         world.hub.child_answered(
             &id,
@@ -2817,6 +2941,85 @@ mod tests {
         assert_eq!(intent, "run cargo test");
         live.settle();
         assert!(live.review.finish(token).is_none());
+    }
+
+    #[test]
+    fn a_new_session_uses_the_chosen_model_and_mode_before_its_first_prompt() {
+        for works in [true, false] {
+            let owner = phone();
+            let mut world = World::new(&[&owner]);
+            assert!(world.join(1, &owner));
+            let path = world.session_file();
+            let mut live = Live::load(&path).unwrap();
+            let id = live.id.clone();
+            let (child, mut rx) = mpsc::unbounded_channel();
+            live.driver = Driver::Child(child);
+            live.path.clear();
+            world.hub.sessions.insert(id.clone(), live);
+            world.hub.replies.insert(owner.key.clone(), {
+                let mut replies = Replies::default();
+                replies.answers.insert("start".into(), None);
+                replies
+            });
+            world.hub.starting.insert(
+                id.clone(),
+                Starting {
+                    phone: owner.key.clone(),
+                    id: json!("start"),
+                    text: "hi".into(),
+                    model: Some(("ollama".into(), "beta".into())),
+                    mode: Mode::Confirm,
+                },
+            );
+            world.hub.child_answered(
+                &id,
+                &json!({"id":"get_state:1","data":{
+                    "sessionFile":path,"model":{"provider":"ollama","id":"alpha"}
+                }}),
+            );
+            assert_eq!(Gate::new(&world.hub.directory, &path).mode(), Mode::Confirm);
+            let select = rx.try_recv().unwrap();
+            assert_eq!(select["type"], "set_model");
+            assert_eq!(select["modelId"], "beta");
+            assert!(rx.try_recv().is_err());
+            world.hub.child_answered(
+                &id,
+                &json!({"id":select["id"],"success":works,"error":"Model not found",
+                    "data":{"provider":"ollama","id":"beta"}}),
+            );
+            if works {
+                assert_eq!(rx.try_recv().unwrap()["message"], "hi");
+                let live = &world.hub.sessions[&id];
+                assert_eq!(
+                    live.transcript.model,
+                    Some(("ollama".into(), "beta".into()))
+                );
+            } else {
+                assert!(rx.try_recv().is_err());
+                let answer = world.answers(&owner, "start").unwrap();
+                assert_eq!(answer["error"]["message"], "Model not found");
+                assert!(!world.hub.sessions.contains_key(&id));
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_session_runs_unasked_only_for_a_verified_owner() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        for (id, mode, verified) in [("a", "auto", false), ("b", "other", true)] {
+            world.hub.request(
+                1,
+                &owner.key,
+                &json!({"id":id,"method":"session.create","params":{
+                    "folder":"/","text":"hi","aiReview":true,"mode":mode,"verified":verified
+                }}),
+            );
+            let answer = world.answers(&owner, id).unwrap();
+            assert_eq!(answer["error"]["code"], "invalid");
+        }
+        assert!(world.hub.sessions.is_empty());
     }
 
     #[test]

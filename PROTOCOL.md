@@ -100,14 +100,15 @@ person to check.
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name"}]}` |
+| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"createOptions":true,"folders":[{"path","name"}]}` |
 | `sessions.list` | `{}` | `{"sessions":[Session]}`, newest first, at most 100 |
 | `session.open` | `{"session","epoch"?,"after"?}` | see below |
 | `session.close` | `{"session"}` | `{}` |
-| `session.create` | `{"folder","text","aiReview":true}` | `{"session":"<session id>"}`; `folder` is a `path` from `hello` |
+| `session.create` | `{"folder","text","aiReview":true,"model"?:{"provider","id"},"mode"?:"ai"\|"auto"\|"confirm","verified"?:bool}` | `{"session":"<session id>"}`; `folder` is a `path` from `hello` |
 | `session.prompt` | `{"session","text","aiReview":true}` | `{"queued":bool}`; while a turn runs the text steers it |
 | `session.abort` | `{"session"}` | `{}` |
 | `models.list` | `{"session"}` | `{"models":[{"provider","id","name"}],"current":{"provider","id"}}` |
+| `models.list` | `{"folder"}` | the same for a new session in this `folder` from `hello`; `current` is its default |
 | `session.model` | `{"session","provider","id"}` | `{}`; `busy` while a turn runs |
 | `session.mode` | `{"session","mode":"ai"\|"auto"\|"confirm","verified":bool}` | `{}`; `ai` and `auto` need `verified: true` |
 | `approval.answer` | `{"session","approval","decision":"allow_once"\|"allow_session"\|"deny","verified":bool}` | `{}`; `not_found` when it was already answered |
@@ -158,6 +159,12 @@ inside. `allow_session` covers later changes of that kind and nothing else.
 A message that starts with a `/` command is refused with `invalid`: an
 extension's command runs its own code, which no approval covers. Paths and
 `/skill:` are ordinary messages.
+
+`createOptions: true` in `hello` says that `models.list` takes a `folder` and
+`session.create` a `model` and a `mode`. An older Mac ignores both, so the phone
+must not offer them there. The Mac applies them before the first message; if the
+model cannot be used, no message is sent and the request fails. `auto` needs
+`verified: true`. Without `mode` the session starts in AI review.
 
 ## Approval
 

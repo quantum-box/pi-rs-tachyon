@@ -25,7 +25,8 @@ between the Mac and the phone, so Tachyon's servers cannot read it.
 
 ## Modes
 
-Update the Mac and the phone together. Choose a mode in the session's input bar:
+Update the Mac and the phone together. Choose a mode in the input bar, also
+before a new session starts:
 
 - **AI review (AI確認)** is the default. On Apple silicon with macOS 26 or
   later, build with an SDK that includes Foundation Models and enable Apple
