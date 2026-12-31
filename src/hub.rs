@@ -1172,6 +1172,7 @@ impl Hub {
         if matches!(
             method,
             "session.create"
+                | "session.createWithModel"
                 | "session.prompt"
                 | "session.abort"
                 | "session.model"
@@ -1210,7 +1211,6 @@ impl Hub {
     ) -> Option<Answer> {
         let session = params["session"].as_str().unwrap_or_default().to_owned();
         if matches!(method, "session.prompt" | "models.list" | "session.model")
-            && !session.is_empty()
             && self.must_wait(&session)
         {
             self.later.entry(session).or_default().push(Later {
@@ -1246,7 +1246,7 @@ impl Hub {
                         .map(|folder| json!({"path":folder,"name":session::folder_name(folder)}))
                         .collect();
                     Ok(json!({
-                        "protocol":1,"instance":instance,"label":label,"aiReview":true,"createOptions":true,
+                        "protocol":1,"instance":instance,"label":label,"aiReview":true,"model_selection":true,"mode_selection":true,
                         "version":env!("CARGO_PKG_VERSION"),"folders":folders
                     }))
                 })
@@ -1289,10 +1289,11 @@ impl Hub {
                 }
                 Some(Ok(json!({})))
             }
-            "session.create" => self.create(phone, id, params),
+            "session.create" => self.create(phone, id, params, false),
+            "session.createWithModel" => self.create(phone, id, params, true),
             "session.prompt" => self.prompt(phone, id, &session, params),
             "session.abort" => Some(self.abort(&session)),
-            "models.list" if session.is_empty() => self.folder_models(phone, id, params),
+            "models.forFolder" => self.folder_models(phone, id, params),
             "models.list" => self.models(phone, id, &session),
             "session.model" => self.select_model(phone, id, &session, params),
             "session.mode" => Some(self.select_mode(&session, params)),
@@ -1476,7 +1477,7 @@ impl Hub {
 
     // --- Acting on a session ---
 
-    fn create(&mut self, phone: &str, id: &Value, params: &Value) -> Option<Answer> {
+    fn create(&mut self, phone: &str, id: &Value, params: &Value, chosen: bool) -> Option<Answer> {
         let folder = PathBuf::from(params["folder"].as_str().unwrap_or_default());
         let Some(text) = message_text(params) else {
             return Some(Err(("invalid", "write a message first".into())));
@@ -1487,12 +1488,10 @@ impl Hub {
                 "commands that start with / run on the Mac only".into(),
             )));
         }
-        let model = match &params["model"] {
-            Value::Null => None,
-            model => match (model["provider"].as_str(), model["id"].as_str()) {
-                (Some(provider), Some(id)) => Some((provider.to_owned(), id.to_owned())),
-                _ => return Some(Err(("invalid", "choose a model".into()))),
-            },
+        let model = match (params["provider"].as_str(), params["id"].as_str()) {
+            _ if !chosen => None,
+            (Some(provider), Some(id)) => Some((provider.to_owned(), id.to_owned())),
+            _ => return Some(Err(("invalid", "choose a model".into()))),
         };
         let mode = match params["mode"].as_str() {
             // Review is the default, so it needs no verification here.
@@ -1620,7 +1619,7 @@ impl Hub {
                 .as_str()
                 .unwrap_or("this model cannot be used")
                 .to_owned();
-            self.answer(&first.phone, &first.id, Err(("failed", reason)));
+            self.answer(&first.phone, &first.id, Err(("model_unavailable", reason)));
         }
         // Nothing was said in it. Letting go of the child ends it.
         self.sessions.remove(session);
