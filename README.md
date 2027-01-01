@@ -44,6 +44,14 @@ and the account stay in place.
 - Run `pi logout openai-chatgpt` on the Mac to sign out. To remove the phone's
   access to this Mac, see **Manage** below.
 
+## Archive or delete a conversation
+
+Press and hold a conversation in the app's Workspace list. Archiving hides it
+until you take it back or continue it. Deleting removes the conversation from
+this Mac for good. Neither touches the folder it worked in. A conversation that
+is running cannot be archived or deleted, and one that is open in a terminal
+cannot be deleted. Work of a Bot can only be archived.
+
 ## Workspace VM on your Mac
 
 On an Apple Silicon Mac, install the VM-enabled edition of Garden first.

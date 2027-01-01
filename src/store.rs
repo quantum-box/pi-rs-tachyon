@@ -1,6 +1,7 @@
 //! This Mac's identity and the phones its owner paired with it.
 //!
 //! The list here decides who is admitted. The server can only shorten it.
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use pi_rs_core::{Error, Result};
@@ -86,6 +87,58 @@ pub(crate) fn save(directory: &Path, host: &Host) -> Result<()> {
     file.persist(directory.join("host.json"))
         .map_err(|error| Error::Io(error.error))?;
     Ok(())
+}
+
+/// Conversations the owner put away, each with its last change at that time.
+/// One that was continued since then is back in the list by itself.
+#[derive(Clone, Default)]
+pub(crate) struct Archive(BTreeMap<String, u64>);
+
+impl Archive {
+    pub fn load(directory: &Path) -> Result<Self> {
+        match std::fs::read(directory.join("archive.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Self)
+                .map_err(|_| Error::Config("the list of archived sessions is damaged".into())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// `summary` is what the phone is shown of a session.
+    pub fn holds(&self, summary: &serde_json::Value) -> bool {
+        summary["state"] == "idle"
+            && summary["id"]
+                .as_str()
+                .and_then(|id| self.0.get(id))
+                .is_some_and(|put_away| {
+                    summary["updated_at"]
+                        .as_u64()
+                        .is_some_and(|updated| updated <= *put_away)
+                })
+    }
+
+    /// Put a session away as it was at `updated`, or take it back.
+    pub fn set(&mut self, directory: &Path, id: &str, updated: Option<u64>) -> Result<()> {
+        let mut next = self.0.clone();
+        match updated {
+            Some(updated) => next.insert(id.to_owned(), updated),
+            None => next.remove(id),
+        };
+        if next == self.0 {
+            return Ok(());
+        }
+        prepare(directory)?;
+        let mut file = tempfile::Builder::new()
+            .prefix(".archive")
+            .tempfile_in(directory)?;
+        serde_json::to_writer(&mut file, &next)?;
+        file.as_file().sync_all()?;
+        file.persist(directory.join("archive.json"))
+            .map_err(|error| Error::Io(error.error))?;
+        self.0 = next;
+        Ok(())
+    }
 }
 
 pub(crate) fn prepare(directory: &Path) -> Result<()> {
