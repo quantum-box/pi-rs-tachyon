@@ -1,12 +1,12 @@
 [package]
 name = "pi-remote"
-version = "0.6.5"
+version = "0.6.6"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/quantum-box/pi-rs-tachyon"
 publish = false
-description = "pi-rs extension: operate this Mac's sessions from a paired phone"
+description = "pi-rs extension: operate this computer's sessions from a paired phone"
 
 [package.metadata.pi]
 extensions = ["pi-remote"]
