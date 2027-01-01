@@ -7,7 +7,8 @@ Upstream Pi has no counterpart. macOS and Linux only.
 
 ## Set up
 
-1. Install the `tachyon` CLI and run `tachyon auth login`.
+1. Install pi-rs in a version that has the `--acp-permissions` option, and the
+   `tachyon` CLI. Run `tachyon auth login`.
 2. Install the extension:
 
    ```sh
