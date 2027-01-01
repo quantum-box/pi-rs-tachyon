@@ -35,6 +35,8 @@ mod power;
 #[cfg(unix)]
 mod relay;
 #[cfg(unix)]
+mod repository;
+#[cfg(unix)]
 mod review;
 #[cfg(unix)]
 mod service;
