@@ -17,6 +17,9 @@ const ITEM_COUNT: usize = 400;
 const ITEMS_BYTES: usize = 4 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 16 * 1024;
 const TEXT_LIMIT: usize = 256 * 1024;
+/// Several files changed at once: their `paths`, the `diff`, and which of them
+/// are `deleted`.
+pub(crate) const PATCH: &str = "apply_patch";
 pub(crate) const DENIED: &str = "The user did not allow this tool call.";
 
 pub(crate) struct Transcript {
@@ -72,7 +75,7 @@ impl Transcript {
         transcript
     }
 
-    /// A conversation that Claude Code stored.
+    /// A conversation that another agent stored.
     pub fn from_steps(steps: Vec<Step>) -> Self {
         let mut transcript = Self::new();
         transcript.add(steps);
@@ -543,6 +546,27 @@ pub(crate) fn describe(name: &str, args: &Value, current: impl Fn(&str) -> Optio
                         fields.shift_remove("command");
                     }
                     call.detail = format!("{command}\n\n{rest}");
+                }
+            }
+        }
+        PATCH => {
+            let paths: Vec<_> = args["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if let (Some(first), Some(diff)) = (paths.first(), args["diff"].as_str()) {
+                call.title = format!("edit {}", first_line(first));
+                if paths.len() > 1 {
+                    call.title = format!("{} +{}", call.title, paths.len() - 1);
+                }
+                if only(args, &["paths", "diff", "deleted"]) {
+                    call.detail = paths.join("\n");
+                    if let Some(deleted) = args.get("deleted") {
+                        call.detail = format!("{}\n\ndeleted: {deleted}", call.detail);
+                    }
+                    call.diff = Some(diff.to_owned());
                 }
             }
         }

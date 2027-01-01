@@ -23,6 +23,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use uuid::Uuid;
 
+use crate::agent::Peek;
 use crate::hub::DIALOG_TITLE;
 use crate::models::Choice;
 use crate::session::{NEVER_STARTED, Start};
@@ -68,23 +69,8 @@ pub(crate) fn root() -> PathBuf {
         .unwrap_or_default()
 }
 
-/// The installed program. This process may have a shorter search path than the
-/// owner's shell.
 pub(crate) fn program() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    std::env::var_os("PATH")
-        .iter()
-        .flat_map(std::env::split_paths)
-        .chain(home.iter().map(|home| home.join(".local/bin")))
-        .chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()])
-        .filter(|folder| folder.is_absolute())
-        .map(|folder| folder.join("claude"))
-        .find(|program| {
-            use std::os::unix::fs::PermissionsExt;
-            program
-                .metadata()
-                .is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
-        })
+    crate::agent::program("claude")
 }
 
 fn command(program: &Path, folder: &Path) -> Command {
@@ -712,11 +698,9 @@ impl Stored {
         let mut first: HashMap<&str, &str> = HashMap::new();
         let mut left: HashSet<&str> = HashSet::new();
         for line in &lines {
-            if let (true, Some(parent), Some(id)) = (
-                is_prompt(line),
-                line["parentUuid"].as_str(),
-                line["uuid"].as_str(),
-            ) && let Some(before) = first.insert(parent, id)
+            if let Some((parent, id)) = prompt_after(line)
+                && let Some(before) = first.insert(parent, id)
+                && before != id
             {
                 left.insert(before);
             }
@@ -780,8 +764,7 @@ impl Stored {
         if line["isSidechain"] == true {
             return Vec::new();
         }
-        if is_prompt(line)
-            && let (Some(parent), Some(id)) = (line["parentUuid"].as_str(), line["uuid"].as_str())
+        if let Some((parent, id)) = prompt_after(line)
             && self
                 .prompts
                 .insert(parent.to_owned(), id.to_owned())
@@ -852,14 +835,16 @@ fn is_prompt(line: &Value) -> bool {
             .is_none_or(|blocks| blocks.iter().all(|block| block["type"] != "tool_result"))
 }
 
-/// What a list shows of a conversation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Peek {
-    pub id: String,
-    pub title: Option<String>,
-    pub folder: PathBuf,
-    /// Another program started it and nobody typed in it.
-    pub automatic: bool,
+/// A prompt and what it follows: nothing when it begins the conversation. The
+/// owner who goes back to the beginning leaves two of those.
+fn prompt_after(line: &Value) -> Option<(&str, &str)> {
+    let parent = match &line["parentUuid"] {
+        Value::Null if line["logicalParentUuid"].is_null() && line["isCompactSummary"] != true => {
+            ""
+        }
+        parent => parent.as_str()?,
+    };
+    is_prompt(line).then_some((parent, line["uuid"].as_str()?))
 }
 
 /// Read only the two ends: a long conversation is many megabytes.
@@ -900,6 +885,7 @@ pub(crate) fn peek(path: &Path) -> Option<Peek> {
             .iter()
             .find_map(|line| line["entrypoint"].as_str())
             .is_some_and(|from| from.starts_with("sdk")),
+        working: false,
     })
 }
 
@@ -1411,6 +1397,15 @@ mod tests {
         assert!(matches!(follower.follow(&path)[..], [Step::Rebuild]));
         let (_, steps) = Stored::open(&path).unwrap();
         assert_eq!(texts(steps), ["Start", "Started", "Right way"]);
+
+        // Also from the very beginning.
+        lines.push(said("f", None, "Another start"));
+        lines.push(replied("g", "f", text("Fine")));
+        std::fs::write(&path, self::text(&lines)).unwrap();
+        let steps = follower.follow(&path);
+        assert!(steps.iter().any(|step| matches!(step, Step::Rebuild)));
+        let (_, steps) = Stored::open(&path).unwrap();
+        assert_eq!(texts(steps), ["Another start", "Fine"]);
     }
 
     #[test]
