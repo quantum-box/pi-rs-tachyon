@@ -44,9 +44,12 @@ const TERMINALS_ARRIVE: Duration = Duration::from_secs(6);
 const MOST_SHAKING: usize = 8;
 const SHAKING_LIFETIME: Duration = Duration::from_secs(10);
 
-const CLAUDE_LOGIN: &str = "sign in to Claude Code on the computer first: claude auth login";
+/// Phones show the text of `failed` as it is.
+const CLAUDE_LOGIN: &str = "コンピュータで Claude Code にログインしてください: claude auth login";
 const CLAUDE_OPEN: &str =
-    "Claude Code has this conversation open on the computer; close it there first";
+    "この会話はコンピュータの Claude Code で開いています。そちらを閉じてから送ってください。";
+/// Claude Code is used a lot more than a phone can list. Leave room for pi.
+const MOST_CLAUDE: usize = 50;
 
 type Local = mpsc::UnboundedSender<Value>;
 type Answer = std::result::Result<Value, (&'static str, String)>;
@@ -2191,7 +2194,7 @@ impl Hub {
             return Err(("not_found", "the folder of this session is gone".into()));
         }
         if claude && claude::open_sessions(&self.catalog.claude).contains_key(id) {
-            return Err(("busy", CLAUDE_OPEN.into()));
+            return Err(("failed", CLAUDE_OPEN.into()));
         }
         let sender = self
             .spawn(id, &folder, Start::Resume(choice), claude)
@@ -3318,6 +3321,10 @@ fn path_of(catalog: &Catalog, id: &str) -> Option<PathBuf> {
         .map(|(path, _)| path.clone())
 }
 
+fn dated(path: PathBuf) -> Option<(SystemTime, PathBuf)> {
+    Some((path.metadata().ok()?.modified().ok()?, path))
+}
+
 /// Stored sessions, newest first. A file is read again only when it changed.
 fn sessions(catalog: &Catalog) -> Vec<Known> {
     let root = store::agent_dir().join("sessions");
@@ -3343,11 +3350,18 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
                 .is_some_and(|extension| extension == "jsonl")
         })
         .chain(bot::files(&catalog.bots))
-        .chain(claude::files(&catalog.claude))
-        .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
+        .filter_map(dated)
         .collect();
     files.sort_by(|left, right| right.cmp(left));
-    files.truncate(300);
+    files.truncate(200);
+    let mut claudes: Vec<_> = claude::files(&catalog.claude)
+        .into_iter()
+        .filter_map(dated)
+        .collect();
+    claudes.sort_by(|left, right| right.cmp(left));
+    claudes.truncate(200);
+    files.extend(claudes);
+    files.sort_by(|left, right| right.cmp(left));
     let (bots, root, remote) = (&catalog.bots, &catalog.claude, store::directory());
     let mut catalog = catalog
         .read
@@ -3402,11 +3416,16 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
         .filter(|known| known.bot.is_none())
         .map(|known| known.id.clone())
         .collect();
+    let mut claudes = 0;
     known
         .into_iter()
         .filter(|known| known.bot.is_none() || !own.contains(&known.id))
         // A session nobody wrote in is not worth showing.
         .filter(|known| known.title.is_some())
+        .filter(|known| {
+            claudes += usize::from(known.claude);
+            !known.claude || claudes <= MOST_CLAUDE
+        })
         .collect()
 }
 
@@ -5503,5 +5522,160 @@ else:
         std::fs::remove_file(earlier).unwrap();
         std::fs::remove_dir(projects).unwrap();
         let _ = std::fs::remove_dir(path.parent().unwrap());
+    }
+
+    /// A Claude Code that answers without a model: it asks before it writes.
+    const FAKE_CLAUDE: &str = r#"#!/bin/sh
+if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit; fi
+echo "$*" >> "$(dirname "$0")/args"
+while read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      id=$(echo "$line" | sed 's/.*"request_id":"\([a-z]*\)".*/\1/')
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'$id'","response":{"models":[{"value":"opus","displayName":"Opus"}]}}}';;
+    *'"type":"user"'*)
+      echo '{"type":"system","subtype":"init"}'
+      echo '{"type":"assistant","message":{"model":"m","content":[{"type":"tool_use","id":"t","name":"Write","input":{"file_path":"a.txt","content":"x"}}]}}'
+      echo '{"type":"control_request","request_id":"w","request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"t","input":{"file_path":"a.txt","content":"x"}}}';;
+    *'"allow"'*)
+      echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"written"}]}}'
+      echo '{"type":"assistant","message":{"model":"m","content":[{"type":"text","text":"Done"}]}}'
+      echo '{"type":"result","is_error":false}';;
+  esac
+done
+"#;
+
+    /// A hub with that program and one stored conversation.
+    fn with_claude(owner: &TestPhone) -> (World, PathBuf, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut world = World::new(&[owner]);
+        assert!(world.join(1, owner));
+        let base = world._directory.path().canonicalize().unwrap();
+        let program = base.join("claude");
+        std::fs::write(&program, FAKE_CLAUDE).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (folder, config) = (base.join("work"), base.join("config"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir_all(config.join("projects/p")).unwrap();
+        std::fs::create_dir_all(config.join("sessions")).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            config.join(format!("projects/p/{id}.jsonl")),
+            format!(
+                "{}\n{}\n",
+                json!({"type":"user","uuid":"a","parentUuid":null,"cwd":folder,
+                    "entrypoint":"cli","message":{"content":"Earlier"}}),
+                json!({"type":"assistant","uuid":"b","parentUuid":"a","message":{
+                    "model":"claude-x","content":[{"type":"text","text":"Yes"}]}})
+            ),
+        )
+        .unwrap();
+        world.hub.claude = Some(program);
+        world.hub.catalog.claude = config;
+        (world, folder, id)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_starts_claude_code_and_allows_what_it_does() {
+        let owner = phone();
+        let (mut world, folder, _) = with_claude(&owner);
+        let answer = world
+            .asks(
+                &owner,
+                "1",
+                "session.createWithModel",
+                json!({"folder":folder,"provider":claude::PROVIDER,"id":"opus",
+                    "aiReview":true,"mode":"confirm","text":"Write it"}),
+            )
+            .await;
+        let session = answer["result"]["session"].as_str().unwrap().to_owned();
+        world
+            .until("approval", |hub| !hub.sessions[&session].asked.is_empty())
+            .await;
+        let live = &world.hub.sessions[&session];
+        assert_eq!(live.summary()["agent"], claude::PROVIDER);
+        let asked = live.asked.values().next().unwrap().shown.clone();
+        assert!(asked["diff"].as_str().unwrap().contains("+x"));
+        assert_eq!(asked["can_allow_session"], true);
+        world
+            .asks(
+                &owner,
+                "2",
+                "approval.answer",
+                json!({"session":session,"approval":asked["id"],
+                    "decision":"allow_once","verified":true}),
+            )
+            .await;
+        world
+            .until("the end", |hub| !hub.sessions[&session].busy())
+            .await;
+        let items = world.hub.sessions[&session].transcript.snapshot();
+        let kinds: Vec<_> = items.iter().map(|item| item["kind"].clone()).collect();
+        assert_eq!(kinds, ["user", "tool", "assistant"]);
+        assert_eq!(items[1]["status"], "done");
+        let args = std::fs::read_to_string(world._directory.path().join("args")).unwrap();
+        assert!(args.contains(&format!("--session-id={session}")) && args.contains("--model=opus"));
+        assert!(args.contains("--permission-mode=default"));
+        // Nobody answered the trust question for this folder.
+        assert!(args.contains("--setting-sources=user"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversation_of_claude_code_continues_unless_the_computer_has_it() {
+        let owner = phone();
+        let (mut world, _, id) = with_claude(&owner);
+        let known = sessions(&world.hub.catalog);
+        let known = known.iter().find(|known| known.id == id).unwrap();
+        assert!(known.claude && known.title.as_deref() == Some("Earlier"));
+        let note = world.hub.catalog.claude.join("sessions/1.json");
+        std::fs::write(
+            &note,
+            json!({"pid":std::process::id(),"sessionId":id,"status":"idle"}).to_string(),
+        )
+        .unwrap();
+        let prompt = json!({"session":id,"text":"More","aiReview":true});
+        let refused = world
+            .asks(&owner, "1", "session.prompt", prompt.clone())
+            .await;
+        assert_eq!(refused["error"]["message"], CLAUDE_OPEN);
+        let refused = world
+            .asks(&owner, "2", "session.delete", json!({"session":id}))
+            .await;
+        assert_eq!(refused["error"]["code"], "busy");
+        // pi cannot take over what Claude Code said.
+        let refused = world
+            .asks(
+                &owner,
+                "3",
+                "session.model",
+                json!({"session":id,"provider":"openai","id":"x"}),
+            )
+            .await;
+        assert_eq!(refused["error"]["code"], "invalid");
+        std::fs::remove_file(note).unwrap();
+        let taken = world.asks(&owner, "4", "session.prompt", prompt).await;
+        assert!(taken["error"].is_null(), "{taken}");
+        let args = std::fs::read_to_string(world._directory.path().join("args")).unwrap();
+        assert!(args.contains(&format!("--resume={id}")) && args.contains("--model=claude-x"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_sees_what_is_typed_into_claude_code_at_the_computer() {
+        use std::io::Write;
+        let owner = phone();
+        let (mut world, _, id) = with_claude(&owner);
+        world.hub.open(1, &id, &json!({})).unwrap();
+        let path = world.hub.sessions[&id].path.clone();
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"user","uuid":"c","parentUuid":"b","message":{"content":"Next"}})
+        )
+        .unwrap();
+        world.hub.sweep();
+        let items = world.hub.sessions[&id].transcript.snapshot();
+        assert_eq!(items.last().unwrap()["text"], "Next");
+        assert_eq!(items.len(), 3);
     }
 }

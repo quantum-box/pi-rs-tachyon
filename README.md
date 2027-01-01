@@ -48,6 +48,29 @@ and the account stay in place.
 - Run `pi logout openai-chatgpt` on the Mac to sign out. To remove the phone's
   access to this Mac, see **Manage** below.
 
+## Claude Code
+
+If Claude Code is installed on this computer, the phone also lists its
+conversations and offers its models under `claude-code`. Sign in once on the
+computer with `claude auth login`. `pi-remote` starts your own, unmodified
+`claude` and never reads or stores its login. Use counts toward your Claude
+plan, or toward whatever you set up in Claude Code. An `ANTHROPIC_API_KEY` in
+pi's environment is not passed on.
+
+- Choose a `claude-code` model before the first message of a new conversation.
+  A conversation stays with Claude Code or with pi; within Claude Code you can
+  change the model.
+- The modes below apply as they do to pi. Everything but reading and
+  Claude's own task list asks, also what your Claude Code settings allow.
+- A conversation that is open in Claude Code on the computer can be read while
+  it runs. Close it there before you continue it on the phone.
+- In a folder where you never answered Claude Code's trust question, the
+  folder's own settings, hooks and MCP servers stay off.
+- Claude Code's questions with choices, plan mode and background commands are
+  not available from the phone.
+- The list shows the 50 newest conversations, without those that other
+  programs started.
+
 ## Archive or delete a conversation
 
 Press and hold a conversation in the app's Workspace list. Archiving hides it
