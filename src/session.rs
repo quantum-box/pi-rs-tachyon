@@ -329,7 +329,7 @@ pub(crate) fn summary(
         if let Some(repository) = &bot.repository {
             summary["folder_name"] = json!(repository);
         }
-        summary["bot"] = json!({"pull_request":bot.pull_request});
+        summary["bot"] = json!({"job":bot.job,"pull_request":bot.pull_request});
     }
     summary
 }

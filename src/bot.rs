@@ -22,6 +22,9 @@ const LONGEST_TURN: Duration = Duration::from_secs(3 * 60 * 60);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Bot {
+    /// The Coding Job that the conversation started with. Tachyon Cloud takes
+    /// what the person adds under it.
+    pub job: String,
     /// The clone that pi-rs works in.
     pub work: PathBuf,
     /// The repository's name without its owner.
@@ -101,6 +104,7 @@ impl Bot {
                     })
         });
         Some(Self {
+            job: id.to_string_lossy().into_owned(),
             work: workspace.join("work"),
             repository: state
                 .repository
@@ -156,6 +160,7 @@ pub(crate) mod tests {
         assert_eq!(files(root), vec![path.clone()]);
         let bot = Bot::of(root, &path).unwrap();
         assert_eq!(bot.repository.as_deref(), Some("app"));
+        assert_eq!(bot.job, "W1");
         assert!(bot.work.ends_with("W1/work"));
         assert!(!bot.running && bot.pull_request.is_none());
 

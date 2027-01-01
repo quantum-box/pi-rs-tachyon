@@ -1493,7 +1493,7 @@ impl Hub {
         {
             return Some(Err((
                 "invalid",
-                "a Bot asked for this work; continue it there".into(),
+                "a Bot asked for this work; continue it through Tachyon Cloud".into(),
             )));
         }
         if matches!(method, "session.prompt" | "models.list") && self.must_wait(&session) {
@@ -4746,7 +4746,7 @@ else:
         let opened = world.hub.open(1, &id, &json!({})).unwrap();
         assert_eq!(opened["session"]["state"], "running");
         assert_eq!(opened["session"]["folder_name"], "app");
-        assert_eq!(opened["session"]["bot"], json!({"pull_request":null}));
+        assert_eq!(opened["session"]["bot"], json!({"job":"W1","pull_request":null}));
         assert_eq!(opened["items"].as_array().unwrap().len(), 1);
 
         for (method, more) in [
