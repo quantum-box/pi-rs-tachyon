@@ -74,7 +74,7 @@ fn text(path: &Path) -> Option<String> {
 fn remote(config: &str) -> Option<String> {
     let mut section = None;
     let mut first = None;
-    for line in config.lines().map(str::trim) {
+    for line in config.lines().map(uncommented) {
         if line.starts_with('[') {
             section = line
                 .strip_prefix("[remote \"")
@@ -91,6 +91,16 @@ fn remote(config: &str) -> Option<String> {
         }
     }
     first
+}
+
+/// A line of Git's settings without the comment that may end it.
+fn uncommented(line: &str) -> &str {
+    let mut quoted = false;
+    let end = line.find(|letter| {
+        quoted ^= letter == '"';
+        !quoted && matches!(letter, '#' | ';')
+    });
+    line[..end.unwrap_or(line.len())].trim()
 }
 
 /// Leaves out the user and password that an address can carry.
@@ -110,16 +120,15 @@ fn name(url: &str) -> Option<String> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
     };
-    if !plain(host) || path.len() > 200 || !path.contains('/') || !path.split('/').all(plain) {
+    if !plain(host) || path.len() > 200 || !path.split('/').all(plain) {
         return None;
     }
     let host = host.to_ascii_lowercase();
     // `github.com-work` is how SSH settings name a second account.
-    Some(if host == "github.com" || host.starts_with("github.com-") {
-        path.to_owned()
-    } else {
-        format!("{host}/{path}")
-    })
+    if host == "github.com" || host.starts_with("github.com-") {
+        return path.contains('/').then(|| path.to_owned());
+    }
+    Some(format!("{host}/{path}"))
 }
 
 #[cfg(test)]
@@ -141,6 +150,10 @@ mod tests {
             name("https://gitlab.com/a/b/app.git").as_deref(),
             Some("gitlab.com/a/b/app")
         );
+        assert_eq!(
+            name("git@git.example.com:app.git").as_deref(),
+            Some("git.example.com/app")
+        );
         for url in [
             "",
             "/srv/git/app.git",
@@ -151,6 +164,20 @@ mod tests {
         ] {
             assert_eq!(name(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn a_comment_is_not_part_of_the_address() {
+        for config in [
+            "[remote \"origin\"] # main\nurl = https://github.com/acme/app # primary",
+            "[remote \"origin\"]\nurl = \"https://github.com/acme/app\" ; primary\n# url = x",
+        ] {
+            assert_eq!(
+                remote(config).as_deref(),
+                Some("https://github.com/acme/app")
+            );
+        }
+        assert_eq!(uncommented("url = \"a#b\" # c"), "url = \"a#b\"");
     }
 
     #[test]
