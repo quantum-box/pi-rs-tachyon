@@ -8,6 +8,8 @@ mod account;
 #[cfg(unix)]
 mod approval;
 #[cfg(unix)]
+mod ask;
+#[cfg(unix)]
 mod cipher;
 #[cfg(unix)]
 mod classifier;
@@ -19,6 +21,10 @@ mod gate;
 mod hooks;
 #[cfg(unix)]
 mod hub;
+#[cfg(unix)]
+mod jobs;
+#[cfg(unix)]
+mod models;
 mod notices;
 #[cfg(unix)]
 mod power;
@@ -34,6 +40,8 @@ mod session;
 mod store;
 #[cfg(unix)]
 mod transcript;
+#[cfg(unix)]
+mod workspace;
 
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {

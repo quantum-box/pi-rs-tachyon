@@ -1,5 +1,7 @@
-use std::io::{BufRead, BufReader, IsTerminal, Write};
-use std::time::Duration;
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
 use pi_rs_core::{Error, Result};
 use serde_json::{Value, json};
@@ -31,6 +33,25 @@ enum RemoteCommand {
     },
     /// Show the connection and the paired phones.
     Status,
+    /// Start the paired Mac's background process or upgrade it when idle.
+    Start,
+    /// Ask this Mac's ChatGPT account once using text from stdin, without tools.
+    Ask {
+        /// Print models available to the signed-in ChatGPT plan and exit.
+        #[arg(long, conflicts_with_all = ["model", "report_tenant"])]
+        list_models: bool,
+        /// Exact ChatGPT model ID from --list-models.
+        #[arg(long, required_unless_present = "list_models")]
+        model: Option<String>,
+        /// Also share this run's status with Coding Jobs in the paired tenant.
+        #[arg(long)]
+        report_tenant: Option<String>,
+    },
+    /// Inspect this Mac's recent Coding Jobs and control status sharing.
+    Jobs {
+        #[command(subcommand)]
+        command: Option<JobsCommand>,
+    },
     /// Stop a phone from using this Mac.
     Remove {
         /// Phone id from `pi-remote status`.
@@ -38,6 +59,19 @@ enum RemoteCommand {
     },
     #[command(hide = true)]
     Serve,
+}
+
+#[derive(clap::Subcommand)]
+enum JobsCommand {
+    /// Share future phone and Garden run timestamps and states with your Tachyon account.
+    On,
+    /// Stop sharing and forget this Mac's local receipts and queued updates.
+    Off,
+    /// Track a Garden VM run. Garden writes a single final state through a pipe.
+    TrackVm {
+        #[arg(long)]
+        tenant: String,
+    },
 }
 
 pub(crate) fn run() -> Result<()> {
@@ -52,7 +86,148 @@ pub(crate) fn run() -> Result<()> {
         RemoteCommand::Serve => runtime()?.block_on(hub::serve(store::directory())),
         RemoteCommand::Pair { tenant, name } => pair(tenant, name),
         RemoteCommand::Status => status(),
+        RemoteCommand::Start => start(),
+        RemoteCommand::Ask {
+            model,
+            report_tenant,
+            ..
+        } => runtime()?.block_on(crate::ask::run(model.as_deref(), report_tenant.as_deref())),
+        RemoteCommand::Jobs { command } => jobs(command),
         RemoteCommand::Remove { phone } => runtime()?.block_on(remove(&phone)),
+    }
+}
+
+fn jobs(command: Option<JobsCommand>) -> Result<()> {
+    let question = match command {
+        Some(JobsCommand::TrackVm { tenant }) => return track_vm(&tenant),
+        Some(JobsCommand::On) => json!({"type":"jobs","enabled":true}),
+        Some(JobsCommand::Off) => json!({"type":"jobs","enabled":false}),
+        None => json!({"type":"jobs"}),
+    };
+    let answer = exchange(&question)?;
+    if answer.is_none() && question["enabled"] == false {
+        crate::jobs::Jobs::forget_offline(&store::directory())?;
+        println!("Coding Jobs: off (0 pending)");
+        return Ok(());
+    }
+    let Some(answer) = answer.filter(|r| r["type"] == "jobs") else {
+        return Err(Error::Config(
+            "start this version of pi-remote with a paired phone first".into(),
+        ));
+    };
+    let toggle = match (answer["enabled"].as_bool(), answer["pause"].as_str()) {
+        (Some(true), Some("legacy")) => "on, paused (waiting for a compatible server)",
+        (Some(true), Some("disabled")) => "on, paused (disabled by server, no backfill)",
+        (Some(true), _) => "on",
+        _ => "off",
+    };
+    let pending = answer["pending"].as_u64().unwrap_or_default();
+    println!("Coding Jobs: {toggle} ({pending} pending)");
+    let platform = std::env::var_os("TACHYON_API_URL").is_none_or(|url| {
+        url.to_str()
+            .is_some_and(|s| s.trim_end_matches('/') == crate::account::DEFAULT_API)
+    });
+    for job in answer["jobs"].as_array().into_iter().flatten() {
+        let field = |key: &str| plain(job[key].as_str().unwrap_or_default());
+        let link = platform
+            .then(|| job_link(job))
+            .flatten()
+            .map(|url| format!("  {url}"))
+            .unwrap_or_default();
+        println!(
+            "  {}  {}  {}  {}{link}",
+            field("started_at"),
+            field("environment"),
+            field("state"),
+            field("job_ref")
+        );
+    }
+    Ok(())
+}
+
+fn job_link(job: &Value) -> Option<String> {
+    let tenant = job["platform_tenant"].as_str()?;
+    let reference = job["job_ref"].as_str()?;
+    if !hub::valid_id("tn_", tenant)
+        || reference.len() != 32
+        || !reference
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'f' | b'0'..=b'9'))
+    {
+        return None;
+    }
+    Some(format!(
+        "https://platform-ui.txcloud.app/coding-jobs/mac-{reference}?tenant={tenant}"
+    ))
+}
+
+// This helper never starts a daemon, invokes authentication or accepts a command.
+pub(crate) fn tracking(tenant: &str, kind: &str) -> Result<Option<UnixStream>> {
+    if !hub::valid_id("tn_", tenant) {
+        return Err(Error::Config("invalid tenant id".into()));
+    }
+    let Ok(mut stream) = UnixStream::connect(hub::socket(&store::directory())) else {
+        return Ok(None);
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    service::say(&mut stream, &json!({"type":kind,"tenant":tenant}))?;
+    let mut line = String::new();
+    BufReader::new((&stream).take(128)).read_line(&mut line)?;
+    let Ok(reply) = serde_json::from_str::<Value>(&line) else {
+        return Ok(None);
+    };
+    Ok((reply["type"] == "tracking" && reply["active"] == true).then_some(stream))
+}
+
+fn track_vm(tenant: &str) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    let input = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    if !input.metadata()?.file_type().is_fifo() {
+        return Err(Error::Config("Garden must supply a status pipe".into()));
+    }
+    if let Some(mut stream) = tracking(tenant, "track_vm")?
+        && let Some(state) = garden_result(input, &stream)?
+    {
+        service::say(&mut stream, &json!({"type":"finish_vm","state":state}))?;
+    }
+    Ok(())
+}
+
+// The socket lifetime is the receipt's identity. EOF, timeout or a malformed
+// line closes it without a completion and the hub records an interruption.
+fn garden_result(mut input: impl Read + AsRawFd, hub: &UnixStream) -> Result<Option<&'static str>> {
+    let mut bytes = [0; 11];
+    let mut used = 0;
+    let deadline = Instant::now() + Duration::from_secs(24 * 60 * 60);
+    let watch = |fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut fds = [watch(input.as_raw_fd()), watch(hub.as_raw_fd())];
+    loop {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as i32;
+        // SAFETY: fds holds two live descriptors and poll writes only their revents.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, remaining) };
+        if ready <= 0 || fds[1].revents != 0 {
+            return Ok(None);
+        }
+        let count = input.read(&mut bytes[used..])?;
+        if count == 0 && used == 0 {
+            return Ok(None);
+        }
+        used += count;
+        if count == 0 || used == bytes.len() || bytes[..used].contains(&b'\n') {
+            return match &bytes[..used] {
+                b"finished\n" => Ok(Some("finished")),
+                b"failed\n" => Ok(Some("failed")),
+                b"cancelled\n" => Ok(Some("cancelled")),
+                _ => Err(Error::Config("invalid Garden job outcome".into())),
+            };
+        }
     }
 }
 
@@ -92,6 +267,22 @@ pub(crate) fn exchange(question: &Value) -> Result<Option<Value>> {
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line)?;
     Ok(serde_json::from_str(&line).ok())
+}
+
+fn start() -> Result<()> {
+    if !service::paired() {
+        return Err(Error::Config("no phone is paired".into()));
+    }
+    let _hub = service::reach(&store::directory())?;
+    let status = exchange(&json!({"type":"status"}))?
+        .ok_or_else(|| Error::Config("the remote background process did not answer".into()))?;
+    if status["version"] != env!("CARGO_PKG_VERSION") {
+        return Err(Error::Config(
+            "a different version is running; try again when the Mac is idle".into(),
+        ));
+    }
+    println!("pi-remote {} is running", env!("CARGO_PKG_VERSION"));
+    Ok(())
 }
 
 fn status() -> Result<()> {
@@ -245,4 +436,86 @@ fn computer_name() -> String {
         .map(|name| name.trim().chars().take(60).collect::<String>())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "Mac".into())
+}
+
+#[cfg(test)]
+mod garden_tests {
+    use super::*;
+
+    #[test]
+    fn asking_requires_an_explicit_model_or_a_catalog_request() {
+        use clap::Parser;
+        for args in [
+            &["ask", "--list-models"][..],
+            &["ask", "--model", "example", "--report-tenant", "tn"],
+        ] {
+            assert!(Cli::try_parse_from(["pi-remote"].iter().chain(args)).is_ok());
+        }
+        for args in [
+            &["ask"][..],
+            &["ask", "--list-models", "--report-tenant", "tn"],
+            &["ask", "--list-models", "--model", "example"],
+            &["ask", "--model", "example", "secret"],
+        ] {
+            assert!(Cli::try_parse_from(["pi-remote"].iter().chain(args)).is_err());
+        }
+    }
+
+    #[test]
+    fn jobs_links_only_accept_the_exact_tenant_and_reference_grammar() {
+        let tenant = format!("tn_{}", "a".repeat(26));
+        let reference = "b".repeat(32);
+        let row =
+            json!({"job_ref":reference,"platform_tenant":tenant,"url":"https://untrusted.test/"});
+        assert_eq!(
+            job_link(&row).unwrap(),
+            format!("https://platform-ui.txcloud.app/coding-jobs/mac-{reference}?tenant={tenant}")
+        );
+        for key in ["job_ref", "platform_tenant"] {
+            for bad in [
+                json!(null),
+                json!(""),
+                json!("../../../bad"),
+                json!(format!("{tenant}&token=bad")),
+            ] {
+                let mut malformed = row.clone();
+                malformed[key] = bad;
+                assert!(job_link(&malformed).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn jobs_accept_only_a_single_garden_result_or_eof() {
+        for (message, expected) in [
+            ("finished\n", Some("finished")),
+            ("failed\n", Some("failed")),
+            ("cancelled\n", Some("cancelled")),
+            ("", None),
+        ] {
+            let (mut writer, reader) = UnixStream::pair().unwrap();
+            let (hub, _peer) = UnixStream::pair().unwrap();
+            writer.write_all(message.as_bytes()).unwrap();
+            drop(writer);
+            assert_eq!(garden_result(reader, &hub).unwrap(), expected);
+        }
+        for message in [
+            "finished",
+            "cancelled\r\n",
+            "failed\nx",
+            "running\n",
+            "malformed input\n",
+            "interrupted\n",
+        ] {
+            let (mut writer, reader) = UnixStream::pair().unwrap();
+            let (hub, _peer) = UnixStream::pair().unwrap();
+            writer.write_all(message.as_bytes()).unwrap();
+            drop(writer);
+            assert!(garden_result(reader, &hub).is_err());
+        }
+        let (_writer, reader) = UnixStream::pair().unwrap();
+        let (hub, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        assert_eq!(garden_result(reader, &hub).unwrap(), None);
+    }
 }

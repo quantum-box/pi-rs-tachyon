@@ -17,13 +17,16 @@ use crate::account::Account;
 use crate::approval::{self, Decision};
 use crate::cipher::{Channel, Handshake};
 use crate::gate::{Gate, Mode};
+use crate::jobs::{self, Jobs};
+use crate::models::{self, Choice};
 use crate::notices::{self, Notice, Notices, session_ref};
 use crate::power;
 use crate::relay::{Ended, Heard, Said};
 use crate::review::{self, Scope, Verdict};
-use crate::session::{self, Driver, Live, NEVER_STARTED, spawn};
+use crate::session::{self, Driver, Live, NEVER_STARTED, Start, spawn};
 use crate::store::{self, Host};
 use crate::transcript::{Applied, Transcript};
+use crate::workspace::{self, Workspace};
 
 const FLUSH: Duration = Duration::from_millis(100);
 /// How the child's own permission gate (`--acp-permissions`) titles a question.
@@ -49,9 +52,13 @@ enum Input {
     Relay(Heard),
     RelayDown(Option<Ended>, Option<String>),
     /// What the server lists for this Mac, or that it no longer does.
-    Listed(Option<Vec<String>>),
+    Listed(Option<jobs::Registration>, Option<Vec<String>>),
     Child(String, Option<Value>),
     Reviewed(String, uuid::Uuid, Verdict),
+    JobsReported(uuid::Uuid, jobs::Delivery),
+    JobsDenied(jobs::Registration, jobs::Delivery),
+    Workspace(workspace::Event),
+    ChatGptChecked(Later, PathBuf, bool),
     /// The result of work done beside the loop, for one phone's request.
     Finished {
         phone: String,
@@ -96,6 +103,8 @@ struct Request {
     id: Value,
     /// A message that joins the running turn, if there is one.
     steer: Option<String>,
+    /// Run both catalog lookups in parallel, including for older phones.
+    plan: Option<tokio::task::JoinHandle<Option<Value>>>,
 }
 
 /// A phone's request that waits until the session has one clear owner.
@@ -104,6 +113,13 @@ struct Later {
     id: Value,
     method: String,
     params: Value,
+}
+
+struct FirstMessage {
+    phone: String,
+    id: Value,
+    text: String,
+    model: Option<Choice>,
 }
 
 struct Pairing {
@@ -133,6 +149,9 @@ struct Hub {
     directory: PathBuf,
     account: Account,
     host: Option<Host>,
+    jobs: Jobs,
+    workspace: Workspace,
+    workspace_needs_inventory: bool,
     /// Asks the relay task to connect for this host, or not at all.
     wanted: watch::Sender<Option<Host>>,
     relay: mpsc::UnboundedSender<Said>,
@@ -145,8 +164,8 @@ struct Hub {
     announced: HashMap<String, (String, String)>,
     /// The pi-rs of the last terminal; it also runs sessions for the phone.
     pi: PathBuf,
-    /// First messages of new sessions: phone, request, text.
-    starting: HashMap<String, (String, Value, String)>,
+    /// Do not release the first message until pi confirms the chosen model.
+    starting: HashMap<String, FirstMessage>,
     later: HashMap<String, Vec<Later>>,
     /// Terminals may still be on their way to this process.
     waits_for_terminals: Instant,
@@ -202,6 +221,9 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
     let (relay, said) = mpsc::unbounded_channel();
     tokio::spawn(stay_connected(account.clone(), wants, said, inputs.clone()));
     let mut hub = Hub {
+        workspace: Workspace::new(workspace::Garden::system(), host.as_ref()),
+        workspace_needs_inventory: false,
+        jobs: Jobs::load(&directory, host.as_ref()),
         directory,
         account,
         host,
@@ -233,12 +255,17 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
     flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut sweep = tokio::time::interval(Duration::from_secs(1));
     let mut unused_since = Instant::now();
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
     loop {
         let streaming = hub
             .sessions
             .values()
             .any(|live| live.transcript.has_unsent());
         tokio::select! {
+            _ = terminate.recv() => break,
+            _ = interrupt.recv() => break,
             Some(input) = received.recv() => {
                 hub.handle(input);
                 hub.publish();
@@ -262,8 +289,13 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
                 }
             }
         }
+        let inputs = hub.inputs.clone();
+        hub.jobs.flush(&hub.account, move |id, result| {
+            let _ = inputs.send(Input::JobsReported(id, result));
+        });
     }
     let _ = std::fs::remove_file(path);
+    hub.workspace.shutdown(&mut hub.jobs).await;
     drop(lock);
     Ok(())
 }
@@ -315,6 +347,11 @@ async fn stay_connected(
         };
         let attempt = async {
             let listed = account.hosts(&host.tenant).await?;
+            if let Some(owner) = jobs::Registration::paired(Some(&host))
+                && let Err(reason) = listed.check_jobs(&owner)
+            {
+                let _ = inputs.send(Input::JobsDenied(owner, reason));
+            }
             if !listed.enabled {
                 return Err(Error::Config(
                     "remote is not enabled for this tenant yet".into(),
@@ -327,10 +364,17 @@ async fn stay_connected(
             let keys = own.map(|own| {
                 own.clients
                     .into_iter()
+                    .filter(|client| {
+                        host.client(&client.public_key)
+                            .is_some_and(|known| known.id == client.id)
+                    })
                     .map(|client| client.public_key)
                     .collect()
             });
-            let _ = inputs.send(Input::Listed(keys.filter(|_| matches)));
+            let _ = inputs.send(Input::Listed(
+                jobs::Registration::paired(Some(&host)),
+                keys.filter(|_| matches),
+            ));
             if !matches {
                 return Err(Error::Config("this Mac is no longer registered".into()));
             }
@@ -410,9 +454,66 @@ impl Hub {
                 }
                 self.count_phones();
             }
-            Input::Listed(keys) => self.listed(keys),
+            Input::Listed(registration, keys) => {
+                if registration != jobs::Registration::paired(self.host.as_ref()) {
+                    return;
+                }
+                self.workspace_needs_inventory = keys.is_none();
+                self.listed(keys);
+                self.bind_workspace();
+            }
             Input::Child(id, value) => self.child(&id, value),
             Input::Reviewed(id, token, verdict) => self.reviewed(&id, token, verdict),
+            Input::JobsReported(id, result) => {
+                if result == jobs::Delivery::Revoked && self.jobs.owns_upload(id) {
+                    self.suspend_workspace();
+                    // Make the relay revalidate the registration before another VM request.
+                    self.wanted.send_replace(None);
+                }
+                self.jobs.delivered(id, result)
+            }
+            Input::JobsDenied(owner, reason) => {
+                if reason == jobs::Delivery::Revoked
+                    && jobs::Registration::paired(self.host.as_ref()).as_ref() == Some(&owner)
+                {
+                    self.suspend_workspace();
+                }
+                self.jobs.denied(&owner, reason);
+            }
+            Input::Workspace(event) => {
+                if let Some((phone, id, result)) = self.workspace.complete(event, &mut self.jobs)
+                    && let Some(peer) = self.peer_of(&phone)
+                {
+                    self.send(peer, &Self::reply(&id, result));
+                }
+            }
+            Input::ChatGptChecked(later, pi, ready) => {
+                let Later {
+                    phone,
+                    id,
+                    method,
+                    params,
+                } = later;
+                if self
+                    .host
+                    .as_ref()
+                    .and_then(|host| host.client(&phone))
+                    .is_none()
+                {
+                    return;
+                }
+                let answer = if !ready || self.pi != pi {
+                    Some(Err((
+                        "chatgpt_login",
+                        "check the ChatGPT login on the Mac".into(),
+                    )))
+                } else {
+                    self.choose(&phone, &id, &method, &params)
+                };
+                if let Some(answer) = answer {
+                    self.answer(&phone, &id, answer);
+                }
+            }
             Input::Finished { phone, id, answer } => self.answer(&phone, &id, answer),
             Input::PairingReady(local, result) => self.pairing_ready(local, result),
             Input::Paired(local, peer, result) => self.paired(local, peer, result),
@@ -433,8 +534,25 @@ impl Hub {
         }
     }
 
+    fn suspend_workspace(&mut self) {
+        self.workspace_needs_inventory = true;
+        self.bind_workspace();
+    }
+
+    fn bind_workspace(&mut self) {
+        let host = self
+            .host
+            .as_ref()
+            .filter(|_| !self.workspace_needs_inventory);
+        for key in self.workspace.bind(host) {
+            self.forget_phone(&key);
+        }
+    }
+
     /// Connect only while a phone is paired or being paired.
-    fn update_wanted(&self) {
+    fn update_wanted(&mut self) {
+        self.jobs.bind(self.host.as_ref());
+        self.bind_workspace();
         let host = self
             .host
             .clone()
@@ -481,6 +599,24 @@ impl Hub {
             .map(|(peer, _)| *peer)
             .collect();
         for peer in gone {
+            self.drop_phone(peer);
+        }
+    }
+
+    fn forget_phone(&mut self, key: &str) {
+        self.replies.remove(key);
+        let peers: Vec<_> = self
+            .phones
+            .iter()
+            .filter_map(|(&peer, phone)| match phone {
+                Phone::Ready { key: held, .. }
+                | Phone::Shaking {
+                    key: Some(held), ..
+                } if held == key => Some(peer),
+                _ => None,
+            })
+            .collect();
+        for peer in peers {
             self.drop_phone(peer);
         }
     }
@@ -543,13 +679,49 @@ impl Hub {
                 }
             }
             Some("reply") => {
+                let Some(own) = value["id"].as_str() else {
+                    return;
+                };
+                if self
+                    .asked
+                    .get(own)
+                    .is_none_or(|r| self.held_by(id).as_ref() != Some(&r.session))
+                {
+                    return;
+                }
                 if let Some(Request {
                     session,
                     phone,
                     id: request,
                     steer,
-                }) = value["id"].as_str().and_then(|id| self.asked.remove(id))
+                    plan,
+                }) = self.asked.remove(own)
                 {
+                    if steer.is_some() {
+                        let accepted = value["error"].is_null()
+                            && value["result"]["queued"] == false
+                            && self
+                                .host
+                                .as_ref()
+                                .and_then(|host| host.client(&phone))
+                                .is_some();
+                        self.jobs.acknowledge(&session, own, accepted);
+                    }
+                    if let Some(plan) = plan {
+                        // Session services wrap the result. Older workers sent
+                        // the rows at the top level instead.
+                        let data = if value["result"]["models"].is_array() {
+                            &value["result"]
+                        } else {
+                            value
+                        };
+                        let current = Choice::read(&data["current"])
+                            .map(|choice| (choice.provider, choice.id));
+                        let general = (value["error"].is_null() && data["models"].is_array())
+                            .then(|| model_list(data, current));
+                        self.finish_models(phone, request, general, plan);
+                        return;
+                    }
                     if steer.is_some()
                         && (value["result"]["queued"] != false || !value["error"].is_null())
                         && let Some(live) = self.sessions.get_mut(&session)
@@ -566,14 +738,6 @@ impl Hub {
                     }
                     let answer = match value["error"].as_str() {
                         Some(error) => Err(("failed", error.to_owned())),
-                        None if value["models"].is_array() => {
-                            let current = value["current"]["provider"]
-                                .as_str()
-                                .zip(value["current"]["id"].as_str());
-                            let current =
-                                current.map(|(provider, id)| (provider.to_owned(), id.to_owned()));
-                            Ok(model_list(value, current))
-                        }
                         None => {
                             let mut result = value["result"].clone();
                             if result["queued"].is_boolean() {
@@ -586,6 +750,37 @@ impl Hub {
                 }
             }
             Some("pair") => self.start_pairing(id, value),
+            Some("jobs") => {
+                if let Some(enabled) = value.get("enabled")
+                    && enabled
+                        .as_bool()
+                        .is_none_or(|on| self.jobs.configure(on).is_err())
+                {
+                    self.tell(id, json!({"type":"unavailable"}));
+                    return;
+                }
+                self.tell(id, self.jobs.local_status(self.account.uses_default_api()));
+            }
+            Some(kind @ ("track_vm" | "track_mac")) => {
+                let active = value["tenant"].as_str().is_some_and(|tenant| match kind {
+                    "track_mac" => self.jobs.local_mac(id, tenant),
+                    _ => self.jobs.garden(id, tenant),
+                });
+                self.tell(id, json!({"type":"tracking","active":active}));
+            }
+            Some(kind @ ("finish_vm" | "finish_mac")) => {
+                let outcome = match value["state"].as_str() {
+                    Some("finished") => jobs::State::Finished,
+                    Some("failed") => jobs::State::Failed,
+                    Some("cancelled") => jobs::State::Cancelled,
+                    _ => jobs::State::Interrupted,
+                };
+                if kind == "finish_mac" {
+                    self.jobs.local_mac_closed(id, outcome);
+                } else {
+                    self.jobs.garden_closed(id, outcome);
+                }
+            }
             Some("confirm") => self.confirm(id, value["code"].as_str(), value["accept"] == true),
             Some("status") => {
                 let phones: Vec<_> = self
@@ -615,8 +810,10 @@ impl Hub {
             }
             // An updated pi-rs replaces an idle older hub.
             Some("replace") => {
-                let idle =
-                    self.pairing.is_none() && self.sessions.values().all(|live| !live.busy());
+                let idle = self.pairing.is_none()
+                    && !self.workspace.busy()
+                    && !self.jobs.running()
+                    && self.sessions.values().all(|live| !live.busy());
                 self.tell(id, json!({"type":"replacing","ok":idle}));
                 if idle {
                     let _ = std::fs::remove_file(socket(&self.directory));
@@ -714,6 +911,8 @@ impl Hub {
     }
 
     fn local_closed(&mut self, id: u64) {
+        self.jobs.garden_closed(id, jobs::State::Interrupted);
+        self.jobs.local_mac_closed(id, jobs::State::Interrupted);
         self.terminal_left(id);
         self.locals.remove(&id);
         if self
@@ -896,9 +1095,14 @@ impl Hub {
             .is_some_and(|pairing| pairing.peer == Some(peer));
         let label = client.label.clone();
         if let Some(host) = self.host.as_mut().filter(|_| current) {
+            let key = client.public_key.clone();
             host.clients
                 .retain(|held| held.public_key != client.public_key);
             host.clients.push(client);
+            self.workspace.forget(&key);
+            self.forget_phone(&key);
+            self.bind_workspace();
+            self.jobs.bind(self.host.as_ref());
             self.save();
             self.waits_for_terminals = Instant::now();
             self.end_pairing(true);
@@ -1044,6 +1248,14 @@ impl Hub {
                 Ok(Some(message)) => {
                     let key = key.clone();
                     match serde_json::from_slice::<Value>(&message) {
+                        Ok(request)
+                            if message.len() > 262_144
+                                && request["method"]
+                                    .as_str()
+                                    .is_some_and(|m| m.starts_with("workspace.")) =>
+                        {
+                            self.drop_phone(peer)
+                        }
                         Ok(request) => self.request(peer, &key, &request),
                         Err(_) => self.drop_phone(peer),
                     }
@@ -1136,14 +1348,19 @@ impl Hub {
             .map(|(peer, _)| *peer)
     }
 
-    fn answer(&mut self, phone: &str, id: &Value, answer: Answer) {
-        let reply = match answer {
+    fn reply(id: &Value, answer: Answer) -> Value {
+        match answer {
             Ok(result) => json!({"id":id,"result":result}),
             Err((code, message)) => json!({"id":id,"error":{"code":code,"message":message}}),
-        };
+        }
+    }
+
+    fn answer(&mut self, phone: &str, id: &Value, answer: Answer) {
+        let reply = Self::reply(id, answer);
         if let Some(held) = id
             .as_str()
             .and_then(|id| self.replies.get_mut(phone)?.answers.get_mut(id))
+            && held.is_none()
         {
             *held = Some(reply.clone());
         }
@@ -1159,10 +1376,26 @@ impl Hub {
             return self.drop_phone(peer);
         };
         let method = request["method"].as_str().unwrap_or_default();
+        let workspace = method.starts_with("workspace.");
+        if workspace
+            && (self.workspace_needs_inventory
+                || !matches!(self.phones.get(&peer),Some(Phone::Ready{key,..}) if key==phone)
+                || self
+                    .host
+                    .as_ref()
+                    .and_then(|host| host.client(phone))
+                    .is_none())
+        {
+            return self.drop_phone(peer);
+        }
         if matches!(
             method,
             "session.create"
+                | "workspace.start"
+                | "workspace.cancel"
+                | "session.createWithModel"
                 | "session.prompt"
+                | "session.promptWithModel"
                 | "session.abort"
                 | "session.model"
                 | "session.mode"
@@ -1184,6 +1417,32 @@ impl Hub {
                 replies.answers.remove(&oldest);
             }
         }
+        if workspace {
+            let inputs = self.inputs.clone();
+            let answer = if request.as_object().is_some_and(|fields| fields.len() == 3) {
+                self.workspace.request(
+                    phone,
+                    id,
+                    method,
+                    &request["params"],
+                    &mut self.jobs,
+                    move |event| {
+                        let _ = inputs.send(Input::Workspace(event));
+                    },
+                )
+            } else {
+                Some(Err(("invalid", "invalid workspace request".into())))
+            };
+            if let Some(answer) = answer {
+                if matches!(method, "workspace.start" | "workspace.cancel") {
+                    self.answer(phone, id, answer);
+                } else {
+                    // A read can reuse a request ID. Never cache the private response.
+                    self.send(peer, &Self::reply(id, answer));
+                }
+            }
+            return;
+        }
         if let Some(answer) = self.perform(peer, phone, id, method, &request["params"]) {
             self.answer(phone, id, answer);
         }
@@ -1199,9 +1458,7 @@ impl Hub {
         params: &Value,
     ) -> Option<Answer> {
         let session = params["session"].as_str().unwrap_or_default().to_owned();
-        if matches!(method, "session.prompt" | "models.list" | "session.model")
-            && self.must_wait(&session)
-        {
+        if matches!(method, "session.prompt" | "models.list") && self.must_wait(&session) {
             self.later.entry(session).or_default().push(Later {
                 phone: phone.to_owned(),
                 id: id.clone(),
@@ -1218,6 +1475,7 @@ impl Hub {
                 let catalog = self.catalog.clone();
                 let label = self.host.as_ref().map(|host| host.label.clone());
                 let instance = self.instance.clone();
+                let garden = self.workspace.garden.clone();
                 // The next sweep looks at the battery and tells it.
                 (self.power, self.power_read) = (None, None);
                 self.beside(phone, id, move || {
@@ -1236,7 +1494,9 @@ impl Hub {
                         .collect();
                     Ok(json!({
                         "protocol":1,"instance":instance,"label":label,"aiReview":true,
-                        "version":env!("CARGO_PKG_VERSION"),"folders":folders
+                        "version":env!("CARGO_PKG_VERSION"),"folders":folders,
+                        "model_selection":true,
+                        "workspace_vm":garden.is_some_and(|garden|garden.available())
                     }))
                 })
             }
@@ -1278,11 +1538,52 @@ impl Hub {
                 }
                 Some(Ok(json!({})))
             }
-            "session.create" => self.create(phone, id, params),
-            "session.prompt" => self.prompt(phone, id, &session, params),
+            "session.create" => self.create(phone, id, params, None),
+            "session.prompt" => {
+                // Older phones send only the session and text. Preserve
+                // their chosen plan across sign-out and worker restarts too.
+                let saved = match self.live(&session) {
+                    Ok(live) => live.transcript.model.as_ref(),
+                    Err(error) => return Some(Err(error)),
+                };
+                if let Some((provider, model)) = saved
+                    && provider == models::CHATGPT
+                {
+                    let mut checked = params.clone();
+                    checked["provider"] = json!(provider);
+                    checked["id"] = json!(model);
+                    return self.perform(peer, phone, id, "session.promptWithModel", &checked);
+                }
+                self.prompt(phone, id, &session, params, None)
+            }
             "session.abort" => Some(self.abort(&session)),
             "models.list" => self.models(phone, id, &session),
-            "session.model" => self.select_model(phone, id, &session, params),
+            "models.forFolder" => {
+                let folder = match self.known_folder(params) {
+                    Ok(folder) => folder,
+                    Err(error) => return Some(Err(error)),
+                };
+                self.folder_catalog(phone, id, folder, None);
+                None
+            }
+            "session.model" | "session.createWithModel" | "session.promptWithModel" => {
+                if params["provider"] != models::CHATGPT {
+                    return self.choose(phone, id, method, params);
+                }
+                let later = Later {
+                    phone: phone.to_owned(),
+                    id: id.clone(),
+                    method: method.to_owned(),
+                    params: params.clone(),
+                };
+                let (inputs, pi, directory) =
+                    (self.inputs.clone(), self.pi.clone(), self.directory.clone());
+                tokio::spawn(async move {
+                    let ready = models::signed_in(&pi, &directory).await;
+                    let _ = inputs.send(Input::ChatGptChecked(later, pi, ready));
+                });
+                None
+            }
             "session.mode" => Some(self.select_mode(&session, params)),
             "approval.answer" => Some(self.decide(phone, &session, params)),
             "session.diff" => {
@@ -1464,8 +1765,70 @@ impl Hub {
 
     // --- Acting on a session ---
 
-    fn create(&mut self, phone: &str, id: &Value, params: &Value) -> Option<Answer> {
+    fn choose(&mut self, phone: &str, id: &Value, method: &str, params: &Value) -> Option<Answer> {
+        let Some(choice) = Choice::read(params) else {
+            return Some(Err(("invalid", "choose a model".into())));
+        };
+        if method == "session.createWithModel" {
+            return self.create(phone, id, params, Some(choice));
+        }
+        let session = params["session"].as_str().unwrap_or_default();
+        if self.must_wait(session) {
+            self.later
+                .entry(session.to_owned())
+                .or_default()
+                .push(Later {
+                    phone: phone.to_owned(),
+                    id: id.clone(),
+                    method: method.to_owned(),
+                    params: params.clone(),
+                });
+            return None;
+        }
+        if method == "session.promptWithModel" {
+            let live = match self.live(session) {
+                Ok(live) => live,
+                Err(error) => return Some(Err(error)),
+            };
+            if !live
+                .transcript
+                .model
+                .as_ref()
+                .is_some_and(|(provider, model)| {
+                    provider == &choice.provider && model == &choice.id
+                })
+            {
+                return Some(Err((
+                    "model_unavailable",
+                    "the model changed on the Mac".into(),
+                )));
+            }
+            return self.prompt(phone, id, session, params, Some(choice));
+        }
+        self.select_model(phone, id, session, &choice)
+    }
+
+    fn known_folder(&self, params: &Value) -> std::result::Result<PathBuf, (&'static str, String)> {
         let folder = PathBuf::from(params["folder"].as_str().unwrap_or_default());
+        let catalog = self.catalog.clone();
+        let known = tokio::task::block_in_place(|| {
+            sessions(&catalog)
+                .iter()
+                .any(|known| known.folder == folder)
+        });
+        if !known || !folder.is_dir() {
+            return Err(("not_found", "this folder is not available".into()));
+        }
+        Ok(folder)
+    }
+
+    fn create(
+        &mut self,
+        phone: &str,
+        id: &Value,
+        params: &Value,
+        model: Option<Choice>,
+    ) -> Option<Answer> {
         let Some(text) = message_text(params) else {
             return Some(Err(("invalid", "write a message first".into())));
         };
@@ -1476,17 +1839,12 @@ impl Hub {
             )));
         }
         // Only folders this Mac already uses with pi-rs.
-        let catalog = self.catalog.clone();
-        let known = tokio::task::block_in_place(|| {
-            sessions(&catalog)
-                .iter()
-                .any(|known| known.folder == folder)
-        });
-        if !known || !folder.is_dir() {
-            return Some(Err(("not_found", "this folder is not available".into())));
-        }
+        let folder = match self.known_folder(params) {
+            Ok(folder) => folder,
+            Err(error) => return Some(Err(error)),
+        };
         let session = uuid::Uuid::new_v4().to_string();
-        let sender = match self.spawn(&session, &folder, false) {
+        let sender = match self.spawn(&session, &folder, Start::New(model.as_ref())) {
             Ok(sender) => sender,
             Err(error) => return Some(Err(("failed", error.to_string()))),
         };
@@ -1510,15 +1868,25 @@ impl Hub {
         );
         self.ask_child(&session, None, json!({"type":"get_state"}));
         // The first message waits until the session's file is known to ask.
-        let first = (phone.to_owned(), id.clone(), text.to_owned());
+        let first = FirstMessage {
+            phone: phone.to_owned(),
+            id: id.clone(),
+            text: text.to_owned(),
+            model,
+        };
         self.starting.insert(session, first);
         self.sessions_changed();
         None
     }
 
-    fn spawn(&self, id: &str, folder: &Path, resume: bool) -> Result<mpsc::UnboundedSender<Value>> {
+    fn spawn(
+        &self,
+        id: &str,
+        folder: &Path,
+        start: Start<'_>,
+    ) -> Result<mpsc::UnboundedSender<Value>> {
         let (inputs, session) = (self.inputs.clone(), id.to_owned());
-        spawn(&self.pi, id, folder, resume, move |value| {
+        spawn(&self.pi, id, folder, start, move |value| {
             let _ = inputs.send(Input::Child(session.clone(), value));
         })
     }
@@ -1532,6 +1900,16 @@ impl Hub {
         );
         command["id"] = json!(id);
         if let Some((phone, request)) = phone {
+            if command["type"] == "prompt"
+                && self.sessions.get(session).is_some_and(|live| !live.running)
+                && self
+                    .host
+                    .as_ref()
+                    .and_then(|host| host.client(phone))
+                    .is_some()
+            {
+                self.jobs.propose(session, &id);
+            }
             self.asked.insert(
                 id,
                 Request {
@@ -1539,6 +1917,7 @@ impl Hub {
                     phone: phone.to_owned(),
                     id: request.clone(),
                     steer: None,
+                    plan: (command["type"] == "get_available_models").then(|| self.plan_models()),
                 },
             );
         }
@@ -1593,7 +1972,11 @@ impl Hub {
     }
 
     /// Make sure something can advance the session.
-    fn driven(&mut self, id: &str) -> std::result::Result<(), (&'static str, String)> {
+    fn driven(
+        &mut self,
+        id: &str,
+        choice: Option<&Choice>,
+    ) -> std::result::Result<(), (&'static str, String)> {
         let live = self.live(id)?;
         if !matches!(live.driver, Driver::None) {
             return Ok(());
@@ -1603,7 +1986,7 @@ impl Hub {
             return Err(("not_found", "the folder of this session is gone".into()));
         }
         let sender = self
-            .spawn(id, &folder, true)
+            .spawn(id, &folder, Start::Resume(choice))
             .map_err(|error| ("failed", error.to_string()))?;
         if let Some(live) = self.sessions.get_mut(id) {
             live.driver = Driver::Child(sender);
@@ -1611,7 +1994,14 @@ impl Hub {
         Ok(())
     }
 
-    fn prompt(&mut self, phone: &str, id: &Value, session: &str, params: &Value) -> Option<Answer> {
+    fn prompt(
+        &mut self,
+        phone: &str,
+        id: &Value,
+        session: &str,
+        params: &Value,
+        choice: Option<Choice>,
+    ) -> Option<Answer> {
         let Some(text) = message_text(params) else {
             return Some(Err(("invalid", "write a message first".into())));
         };
@@ -1621,10 +2011,36 @@ impl Hub {
                 "commands that start with / run on the Mac only".into(),
             )));
         }
-        if let Err(error) = self.driven(session) {
+        if self.starting.contains_key(session) {
+            return Some(Err(("busy", "this session is still starting".into())));
+        }
+        // A plain --resume can pick the first configured model even when
+        // the file holds the last choice. Use only a checked selection.
+        if let Err(error) = self.driven(session, choice.as_ref()) {
             return Some(Err(error));
         }
         let live = self.sessions.get_mut(session)?;
+        // A resumed worker can have a different default than the saved
+        // transcript. Check its actual provider before giving it the text.
+        if matches!(live.driver, Driver::Child(_))
+            && !live.running
+            && let Some(model) = choice
+        {
+            live.notices.for_phone = true;
+            live.review.receive(params, live.busy());
+            live.prompted = Some(Instant::now());
+            self.starting.insert(
+                session.to_owned(),
+                FirstMessage {
+                    phone: phone.to_owned(),
+                    id: id.clone(),
+                    text: text.to_owned(),
+                    model: Some(model),
+                },
+            );
+            self.ask_child(session, None, json!({"type":"get_state"}));
+            return None;
+        }
         let steer = matches!(live.driver, Driver::Terminal(_)).then_some(text);
         // Before pi-rs hears it: from now on, tools ask here if they should.
         if !live.path.as_os_str().is_empty()
@@ -1654,6 +2070,19 @@ impl Hub {
         let own = uuid::Uuid::new_v4().to_string();
         command["id"] = json!(own);
         let session = self.held_by(local).unwrap_or_default();
+        if command["type"] == "prompt"
+            && self
+                .sessions
+                .get(&session)
+                .is_some_and(|live| !live.running)
+            && self
+                .host
+                .as_ref()
+                .and_then(|host| host.client(phone))
+                .is_some()
+        {
+            self.jobs.propose(&session, &own);
+        }
         self.asked.insert(
             own,
             Request {
@@ -1661,6 +2090,7 @@ impl Hub {
                 phone: phone.to_owned(),
                 id: id.clone(),
                 steer: command["text"].as_str().map(str::to_owned),
+                plan: (command["type"] == "models").then(|| self.plan_models()),
             },
         );
         self.tell(local, command);
@@ -1679,8 +2109,71 @@ impl Hub {
         Ok(json!({}))
     }
 
+    fn plan_models(&self) -> tokio::task::JoinHandle<Option<Value>> {
+        let (pi, directory) = (self.pi.clone(), self.directory.clone());
+        tokio::spawn(async move { models::chatgpt(&pi, &directory).await })
+    }
+
+    fn finish_models(
+        &self,
+        phone: String,
+        id: Value,
+        general: Option<Value>,
+        plan: tokio::task::JoinHandle<Option<Value>>,
+    ) {
+        let inputs = self.inputs.clone();
+        tokio::spawn(async move {
+            let answer = Ok(models::combined(general, plan.await.ok().flatten()));
+            let _ = inputs.send(Input::Finished { phone, id, answer });
+        });
+    }
+
+    fn folder_catalog(
+        &self,
+        phone: &str,
+        id: &Value,
+        folder: PathBuf,
+        current: Option<(String, String)>,
+    ) {
+        let (inputs, phone, id) = (self.inputs.clone(), phone.to_owned(), id.clone());
+        let (pi, directory) = (self.pi.clone(), self.directory.clone());
+        tokio::spawn(async move {
+            let (general, account) = tokio::join!(
+                models::for_folder(&pi, &folder),
+                models::chatgpt(&pi, &directory)
+            );
+            let mut result = models::combined(general, account);
+            if let Some((provider, model)) = current {
+                result["current"] = json!({"provider":provider,"id":model});
+            }
+            let _ = inputs.send(Input::Finished {
+                phone,
+                id,
+                answer: Ok(result),
+            });
+        });
+    }
+
     fn models(&mut self, phone: &str, id: &Value, session: &str) -> Option<Answer> {
-        if let Err(error) = self.driven(session) {
+        // Browsing must not restart a saved plan session on the default
+        // provider. Even after logout the user can choose a different model.
+        let live = match self.live(session) {
+            Ok(live) => live,
+            Err(error) => return Some(Err(error)),
+        };
+        if matches!(live.driver, Driver::None)
+            && live
+                .transcript
+                .model
+                .as_ref()
+                .is_some_and(|(p, _)| p == models::CHATGPT)
+        {
+            let folder = live.folder.clone();
+            let current = live.transcript.model.clone();
+            self.folder_catalog(phone, id, folder, current);
+            return None;
+        }
+        if let Err(error) = self.driven(session, None) {
             return Some(Err(error));
         }
         match self.sessions.get(session)?.driver {
@@ -1701,17 +2194,17 @@ impl Hub {
         phone: &str,
         id: &Value,
         session: &str,
-        params: &Value,
+        choice: &Choice,
     ) -> Option<Answer> {
-        let (Some(provider), Some(model)) = (params["provider"].as_str(), params["id"].as_str())
-        else {
-            return Some(Err(("invalid", "choose a model".into())));
-        };
-        if let Err(error) = self.driven(session) {
+        let Choice {
+            provider,
+            id: model,
+        } = choice;
+        if let Err(error) = self.driven(session, (provider == models::CHATGPT).then_some(choice)) {
             return Some(Err(error));
         }
         let live = self.sessions.get(session)?;
-        if live.running {
+        if live.busy() || !live.asked.is_empty() {
             return Some(Err(("busy", "wait until the current turn ends".into())));
         }
         match live.driver {
@@ -1921,12 +2414,13 @@ impl Hub {
 
     /// Whatever would have answered these is gone.
     fn fail_requests(&mut self, session: &str, reason: &str) {
+        self.jobs.settle(session, jobs::State::Interrupted);
         let lost: Vec<Request> = self
             .asked
             .extract_if(|_, request| request.session == session)
             .map(|(_, request)| request)
             .collect();
-        if let Some((phone, id, _)) = self.starting.remove(session) {
+        if let Some(FirstMessage { phone, id, .. }) = self.starting.remove(session) {
             self.answer(&phone, &id, Err(("failed", reason.to_owned())));
         }
         for request in lost {
@@ -1939,6 +2433,27 @@ impl Hub {
         let own = value["id"].as_str().unwrap_or_default();
         if own.starts_with("get_state:") {
             if let Some(live) = self.sessions.get_mut(session) {
+                let Some(first) = self.starting.remove(session) else {
+                    return;
+                };
+                if first.model.is_some()
+                    && (value["success"] != true
+                        || first.model != Choice::read(&value["data"]["model"]))
+                {
+                    live.prompted = None;
+                    if !live.running {
+                        live.driver = Driver::Closing;
+                    }
+                    self.answer(
+                        &first.phone,
+                        &first.id,
+                        Err((
+                            "model_unavailable",
+                            "pi did not confirm the requested model".into(),
+                        )),
+                    );
+                    return;
+                }
                 // The phone started it. A terminal may open it later.
                 let ready = match value["data"]["sessionFile"].as_str() {
                     Some(path) => {
@@ -1958,25 +2473,48 @@ impl Hub {
                 if ready.is_err() {
                     live.driver = Driver::Closing;
                 }
-                if let Some((phone, id, text)) = self.starting.remove(session) {
-                    match ready {
-                        Ok(()) => self.ask_child(
-                            session,
-                            Some((&phone, &id)),
-                            json!({"type":"prompt","message":text}),
-                        ),
-                        Err(error) => self.answer(&phone, &id, Err(("failed", error))),
-                    }
+                match ready {
+                    Ok(()) => self.ask_child(
+                        session,
+                        Some((&first.phone, &first.id)),
+                        json!({"type":"prompt","message":first.text}),
+                    ),
+                    Err(error) => self.answer(&first.phone, &first.id, Err(("failed", error))),
                 }
             }
             return;
         }
+        if self.asked.get(own).is_none_or(|r| r.session != session) {
+            return;
+        }
         let Some(Request {
-            phone, id: request, ..
+            phone,
+            id: request,
+            plan,
+            ..
         }) = self.asked.remove(own)
         else {
             return;
         };
+        if own.starts_with("prompt:") {
+            let accepted = value["success"] == true
+                && self
+                    .host
+                    .as_ref()
+                    .and_then(|host| host.client(&phone))
+                    .is_some();
+            self.jobs.acknowledge(session, own, accepted);
+        }
+        if let Some(plan) = plan {
+            let current = self
+                .sessions
+                .get(session)
+                .and_then(|live| live.transcript.model.clone());
+            let general = (value["success"] == true && value["data"]["models"].is_array())
+                .then(|| model_list(&value["data"], current));
+            self.finish_models(phone, request, general, plan);
+            return;
+        }
         if value["success"] != true {
             if own.starts_with("prompt:")
                 && let Some(live) = self.sessions.get_mut(session)
@@ -1995,13 +2533,6 @@ impl Hub {
             Some("prompt") => {
                 let running = self.sessions.get(session).is_some_and(|live| live.running);
                 json!({"session":session,"queued":running})
-            }
-            Some("get_available_models") => {
-                let current = self
-                    .sessions
-                    .get(session)
-                    .and_then(|live| live.transcript.model.clone());
-                model_list(&value["data"], current)
             }
             Some("set_model") => {
                 if let Some(live) = self.sessions.get_mut(session)
@@ -2065,10 +2596,24 @@ impl Hub {
                 self.sessions_changed();
             }
             Some("agent_settled") => {
+                let state = if value["aborted"] == true {
+                    jobs::State::Cancelled
+                } else if value["success"] == false {
+                    jobs::State::Failed
+                } else {
+                    jobs::State::Finished
+                };
+                self.jobs.settle(id, state);
                 live.settle();
                 self.sessions_changed();
             }
+            Some("message_end" | "turn_end") => match value["message"]["stopReason"].as_str() {
+                Some("error") => self.jobs.fault(id, jobs::State::Failed),
+                Some("aborted") => self.jobs.fault(id, jobs::State::Cancelled),
+                _ => {}
+            },
             Some("error") => {
+                self.jobs.fault(id, jobs::State::Failed);
                 let text = value["message"]
                     .as_str()
                     .unwrap_or("The run failed.")
@@ -2189,6 +2734,7 @@ impl Hub {
     // --- Housekeeping ---
 
     fn sweep(&mut self) {
+        self.workspace.expire();
         if self
             .pairing
             .as_ref()
@@ -2267,7 +2813,8 @@ impl Hub {
             .host
             .as_ref()
             .is_some_and(|host| !host.clients.is_empty());
-        let busy = phone && self.sessions.values().any(|live| live.running);
+        let busy =
+            phone && (self.workspace.running() || self.sessions.values().any(|live| live.running));
         if !busy {
             if let Some(mut child) = self.awake.take() {
                 let _ = child.kill();
@@ -2321,7 +2868,7 @@ fn names_a_command(text: &str) -> bool {
 
 /// What Tachyon calls a Mac or a phone. It goes into the code and onto the
 /// screen, so nothing else is accepted.
-fn valid_id(prefix: &str, id: &str) -> bool {
+pub(crate) fn valid_id(prefix: &str, id: &str) -> bool {
     id.strip_prefix(prefix).is_some_and(|rest| {
         rest.len() == 26
             && rest
@@ -2332,7 +2879,7 @@ fn valid_id(prefix: &str, id: &str) -> bool {
 
 /// The `pi` to run until a terminal names its own. A version manager can put
 /// another `pi` first on the path, so prefer the one installed with this program.
-fn beside(program: Option<&Path>) -> PathBuf {
+pub(crate) fn beside(program: Option<&Path>) -> PathBuf {
     program
         .map(|program| program.with_file_name("pi"))
         .filter(|pi| pi.is_file())
@@ -2456,6 +3003,9 @@ mod tests {
             let (relay, said) = mpsc::unbounded_channel();
             let (inputs, received) = mpsc::unbounded_channel();
             let hub = Hub {
+                workspace: Workspace::new(None, Some(&host)),
+                workspace_needs_inventory: false,
+                jobs: Jobs::load(&directory.path().join("remote"), Some(&host)),
                 directory: directory.path().join("remote"),
                 account: Account::new().unwrap(),
                 host: Some(host),
@@ -2542,6 +3092,790 @@ mod tests {
         fn answers(&mut self, phone: &TestPhone, id: &str) -> Option<Value> {
             self.hub.replies[&phone.key].answers[id].clone()
         }
+
+        fn child_session(&mut self) -> (String, mpsc::UnboundedReceiver<Value>) {
+            let mut live = Live::load(&self.session_file()).unwrap();
+            let id = uuid::Uuid::new_v4().to_string();
+            live.id = id.clone();
+            let (tx, rx) = mpsc::unbounded_channel();
+            live.driver = Driver::Child(tx);
+            live.transcript.select_model(models::CHATGPT, "same");
+            self.hub.sessions.insert(id.clone(), live);
+            (id, rx)
+        }
+
+        fn checked_prompt(&mut self, owner: &TestPhone, session: &str, ready: bool) {
+            self.hub
+                .replies
+                .entry(owner.key.clone())
+                .or_default()
+                .answers
+                .insert("r".into(), None);
+            let later = Later {
+                phone: owner.key.clone(),
+                id: json!("r"),
+                method: "session.promptWithModel".into(),
+                params: json!({"provider": models::CHATGPT, "id":"same", "session":session,"text":"my text"}),
+            };
+            self.hub
+                .handle(Input::ChatGptChecked(later, self.hub.pi.clone(), ready));
+        }
+
+        fn enable_jobs(&mut self) {
+            store::prepare(&self.hub.directory).unwrap();
+            self.hub.local(99, &json!({"type":"jobs","enabled":true}));
+            assert_eq!(self.hub.jobs.status()["enabled"], true);
+        }
+
+        fn workspace_read(&mut self, phone: &TestPhone, method: &str, params: Value) -> Answer {
+            self.hub
+                .workspace
+                .request(
+                    &phone.key,
+                    &json!("read"),
+                    method,
+                    &params,
+                    &mut self.hub.jobs,
+                    |_| {},
+                )
+                .unwrap()
+        }
+
+        async fn workspace_event(&mut self) {
+            let event = tokio::time::timeout(Duration::from_secs(12), self._inputs.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(event, Input::Workspace(_)));
+            self.hub.handle(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_is_private_to_the_requesting_pairing_and_reuses_one_job_reference() {
+        let (owner, other) = (phone(), phone());
+        let mut world = World::new(&[&owner, &other]);
+        assert!(world.join(1, &owner) && world.join(2, &other));
+        world.enable_jobs();
+        world.hub.workspace.garden = Some(workspace::Garden::fixture(
+            world._directory.path(),
+            r#"
+import json,sys
+query=json.load(sys.stdin)
+if query=={"action":"models"}:
+    print('{"signed_in":false,"models":[]}')
+else:
+    assert query=={"action":"run","mode":"edit","text":"private body","prompt":"private request","model":"plan-1"}
+    print('{"answer":"private result","edited":"private revision"}')
+"#,
+        ));
+        let start = json!({"id":"act","method":"workspace.start","params":{"verified":true,"mode":"edit","text":"private body","prompt":"private request","model":"plan-1"}});
+        world.hub.request(1, &owner.key, &start);
+        let receipt = world.answers(&owner, "act").unwrap();
+        let run = receipt["result"]["run"].clone();
+        assert_eq!(run.as_str().unwrap().len(), 32);
+        assert_eq!(world.hub.jobs.status()["jobs"][0]["job_ref"], run);
+        assert_eq!(
+            world.hub.jobs.status()["jobs"][0]["environment"],
+            "workspace_vm"
+        );
+        world.hub.request(1, &owner.key, &start);
+        assert_eq!(world.answers(&owner, "act").unwrap(), receipt);
+        world.hub.request(2, &other.key, &start);
+        assert_eq!(
+            world.answers(&other, "act").unwrap()["error"]["code"],
+            "busy"
+        );
+        let foreign_cancel =
+            json!({"id":"cancel","method":"workspace.cancel","params":{"verified":true,"run":run}});
+        world.hub.request(2, &other.key, &foreign_cancel);
+        assert_eq!(
+            world.answers(&other, "cancel").unwrap()["error"]["code"],
+            "not_found"
+        );
+        assert_eq!(
+            world
+                .workspace_read(&other, "workspace.list", json!({}))
+                .unwrap()["runs"],
+            json!([])
+        );
+        assert_eq!(
+            world
+                .workspace_read(&other, "workspace.read", json!({"run":run}))
+                .unwrap_err()
+                .0,
+            "not_found"
+        );
+        world.workspace_event().await;
+        let row = world
+            .workspace_read(&owner, "workspace.read", json!({"run":run}))
+            .unwrap();
+        assert_eq!(row["answer"], "private result");
+        assert_eq!(row["edited"], "private revision");
+        assert_eq!(row["state"], "finished");
+        let summaries = world
+            .workspace_read(&owner, "workspace.list", json!({}))
+            .unwrap();
+        assert_eq!(summaries["runs"][0].as_object().unwrap().len(), 5);
+        assert!(!summaries.to_string().contains("private"));
+        assert_eq!(world.hub.jobs.status()["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(world.hub.jobs.status()["jobs"][0]["state"], "finished");
+        let stored = std::fs::read_to_string(world.hub.directory.join("coding-jobs.json")).unwrap();
+        assert!(!stored.contains("private") && !stored.contains("plan-1"));
+        // Reads with the act ID cannot replace the cached, content-free receipt.
+        for (method, params) in [
+            ("workspace.read", json!({"run":run})),
+            ("workspace.list", json!({})),
+            ("workspace.models", json!({})),
+        ] {
+            world.hub.request(
+                1,
+                &owner.key,
+                &json!({"method":method,"id":"act","params":params}),
+            );
+            if method == "workspace.models" {
+                world.workspace_event().await;
+            }
+            assert_eq!(world.answers(&owner, "act").unwrap(), receipt);
+        }
+        assert!(world.join(3, &owner));
+        world.hub.request(3, &owner.key, &start);
+        assert_eq!(world.answers(&owner, "act").unwrap(), receipt);
+        assert!(!world.hub.workspace.busy());
+        let pairing = world
+            .hub
+            .host
+            .as_ref()
+            .unwrap()
+            .client(&owner.key)
+            .unwrap()
+            .clone();
+        world.hub.listed(Some(vec![other.key.clone()]));
+        assert!(!world.hub.replies.contains_key(&owner.key));
+        assert!(world.hub.peer_of(&owner.key).is_none());
+        world.hub.host.as_mut().unwrap().clients.push(pairing);
+        world.hub.update_wanted();
+        assert_eq!(
+            world
+                .workspace_read(&owner, "workspace.list", json!({}))
+                .unwrap()["runs"],
+            json!([])
+        );
+        assert_eq!(
+            world
+                .workspace_read(&owner, "workspace.read", json!({"run":run}))
+                .unwrap_err()
+                .0,
+            "not_found"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_cancel_and_re_registration_are_bound_to_the_original_turn() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        world.hub.workspace.garden = Some(workspace::Garden::fixture(
+            world._directory.path(),
+            "import sys\nsys.stdin.read()\nprint('{\"answer\":\"ok\"}')",
+        ));
+        let start = json!({"id":"first","method":"workspace.start","params":{"verified":true,"mode":"verify","text":"","prompt":""}});
+        world.hub.request(1, &owner.key, &start);
+        let reference = world.answers(&owner, "first").unwrap()["result"]["run"].clone();
+        let cancel = json!({"id":"stop","method":"workspace.cancel","params":{"run":reference,"verified":true}});
+        world.hub.request(1, &owner.key, &cancel);
+        world.hub.request(1, &owner.key, &cancel);
+        assert_eq!(world.answers(&owner, "stop").unwrap()["result"], json!({}));
+        assert!(world.hub.workspace.busy());
+        let mut retry = start.clone();
+        retry["id"] = json!("retry");
+        world.hub.request(1, &owner.key, &retry);
+        assert_eq!(
+            world.answers(&owner, "retry").unwrap()["error"]["code"],
+            "busy"
+        );
+        world.workspace_event().await;
+        let result = world
+            .workspace_read(&owner, "workspace.read", json!({"run":reference}))
+            .unwrap();
+        assert_eq!(result["state"], "cancelled");
+        assert!(result.get("answer").is_none());
+        assert_eq!(world.hub.jobs.status()["enabled"], false);
+        assert!(!world.hub.directory.join("coding-jobs.json").exists());
+        retry["id"] = json!("another");
+        world.hub.request(1, &owner.key, &retry);
+        assert!(world.hub.workspace.running());
+        world.hub.host.as_mut().unwrap().id = Some("replacement".into());
+        world.hub.update_wanted();
+        assert!(!world.hub.replies.contains_key(&owner.key));
+        assert!(world.hub.workspace.busy());
+        world.workspace_event().await;
+        assert!(!world.hub.workspace.busy());
+        assert_eq!(
+            world
+                .workspace_read(&owner, "workspace.list", json!({}))
+                .unwrap()["runs"],
+            json!([])
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_revocation_requires_the_current_upload_and_a_fresh_inventory() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        world.enable_jobs();
+        world.hub.workspace.garden =
+            Some(workspace::Garden::fixture(world._directory.path(), "pass"));
+        world.hub.request(1,&owner.key,&json!({"id":"start","method":"workspace.start","params":{"verified":true,"mode":"verify","text":"","prompt":""}}));
+        let upload = jobs::tests::upload(&mut world.hub.jobs);
+        world.hub.handle(Input::JobsReported(
+            uuid::Uuid::new_v4(),
+            jobs::Delivery::Revoked,
+        ));
+        assert!(!world.hub.workspace_needs_inventory);
+        assert!(world.hub.replies.contains_key(&owner.key));
+        world
+            .hub
+            .handle(Input::JobsReported(upload, jobs::Delivery::Revoked));
+        assert!(world.hub.workspace_needs_inventory);
+        assert!(!world.hub.replies.contains_key(&owner.key));
+        assert!(world.hub.peer_of(&owner.key).is_none());
+        world.hub.update_wanted();
+        assert!(
+            world
+                .workspace_read(&owner, "workspace.list", json!({}))
+                .is_err()
+        );
+        world.workspace_event().await;
+        assert!(!world.hub.workspace.busy());
+        let current = jobs::Registration::paired(world.hub.host.as_ref());
+        world
+            .hub
+            .handle(Input::Listed(None, Some(vec![owner.key.clone()])));
+        assert!(world.hub.workspace_needs_inventory);
+        world
+            .hub
+            .handle(Input::Listed(current, Some(vec![owner.key.clone()])));
+        assert!(!world.hub.workspace_needs_inventory);
+        assert_eq!(
+            world
+                .workspace_read(&owner, "workspace.list", json!({}))
+                .unwrap()["runs"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn workspace_requests_require_pairing_an_exact_schema_and_an_opt_in() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let start = json!({"id":"run","method":"workspace.start","params":{"verified":true,"mode":"verify","text":"","prompt":""}});
+        world.hub.request(1, &owner.key, &start);
+        assert!(!world.hub.replies.contains_key(&owner.key));
+        assert!(world.join(1, &owner));
+        world.hub.request(1, &owner.key, &start);
+        assert_eq!(
+            world.answers(&owner, "run").unwrap()["error"]["code"],
+            "failed"
+        );
+        for (method, params) in [
+            (
+                "workspace.cancel",
+                json!({"run":"a".repeat(32),"verified":false}),
+            ),
+            ("workspace.read", json!({"run":"a".repeat(32),"path":"/"})),
+            ("workspace.list", json!({"tenant":"anything"})),
+            ("workspace.models", json!({"provider":"other"})),
+        ] {
+            assert_eq!(
+                world.workspace_read(&owner, method, params).unwrap_err().0,
+                "invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn jobs_follow_accepted_phone_prompts_in_a_child_only() {
+        for outcome in ["rejected", "finished", "cancelled", "failed", "interrupted"] {
+            let owner = phone();
+            let mut world = World::new(&[&owner]);
+            world.enable_jobs();
+            let (id, mut child) = world.child_session();
+            world.checked_prompt(&owner, &id, true);
+            let check = child.try_recv().unwrap();
+            world.hub.child_answered(
+                &id,
+                &json!({"id":check["id"],"success":true,"data":{
+                    "sessionFile":world.hub.sessions[&id].path,
+                    "model":{"provider":models::CHATGPT,"id":"same"}
+                }}),
+            );
+            let prompt = child.try_recv().unwrap();
+            assert_eq!(prompt["type"], "prompt");
+            assert_eq!(world.hub.jobs.status()["jobs"], json!([]));
+            let reply =
+                json!({"type":"response","id":prompt["id"],"success":outcome != "rejected"});
+            world.hub.child_answered("wrong session", &reply);
+            assert_eq!(world.hub.jobs.status()["jobs"], json!([]));
+            world.hub.child(&id, Some(reply.clone()));
+            world.hub.child(&id, Some(reply));
+            if outcome == "rejected" {
+                assert_eq!(world.hub.jobs.status()["jobs"], json!([]));
+                continue;
+            }
+            let first = world.hub.jobs.status()["jobs"][0].clone();
+            assert_eq!(first["state"], "running");
+            assert_eq!(first["environment"], "mac");
+            world.hub.child(&id, Some(json!({"type":"agent_start"})));
+            assert!(
+                world
+                    .hub
+                    .prompt(
+                        &owner.key,
+                        &json!("steer"),
+                        &id,
+                        &json!({"text":"private steer"}),
+                        None
+                    )
+                    .is_none()
+            );
+            let steer = child.try_recv().unwrap();
+            world
+                .hub
+                .child_answered(&id, &json!({"id":steer["id"],"success":true}));
+            if outcome == "failed" {
+                world.hub.child(&id, Some(json!({"type":"message_end","message":{"stopReason":"error","content":"private details"}})));
+            }
+            if outcome == "interrupted" {
+                world.hub.child(&id, None);
+            } else {
+                world.hub.child(
+                    &id,
+                    Some(json!({"type":"agent_settled","aborted":outcome == "cancelled"})),
+                );
+            }
+            let jobs = world.hub.jobs.status()["jobs"].clone();
+            assert_eq!(jobs.as_array().unwrap().len(), 1);
+            assert_eq!(jobs[0]["state"], outcome);
+            assert_eq!(jobs[0]["job_ref"], first["job_ref"]);
+            let journal =
+                std::fs::read_to_string(world.hub.directory.join("coding-jobs.json")).unwrap();
+            for secret in [
+                &id[..],
+                "my text",
+                "private",
+                "session.jsonl",
+                "same",
+                models::CHATGPT,
+                &owner.key,
+            ] {
+                assert!(!journal.contains(secret));
+            }
+        }
+    }
+
+    #[test]
+    fn jobs_in_a_terminal_exclude_local_turns_rejections_and_steering() {
+        for outcome in [
+            "rejected",
+            "steer",
+            "finished",
+            "failed",
+            "cancelled",
+            "interrupted",
+        ] {
+            let owner = phone();
+            let mut world = World::new(&[&owner]);
+            world.enable_jobs();
+            let (id, _) = world.child_session();
+            let (tx, mut terminal) = mpsc::unbounded_channel();
+            world.hub.locals.insert(1, tx);
+            world.hub.sessions.get_mut(&id).unwrap().driver = Driver::Terminal(1);
+            let event = |value| json!({"type":"event","value":value});
+            world.hub.local(1, &event(json!({"type":"agent_started"})));
+            world
+                .hub
+                .local(1, &event(json!({"type":"agent_settled","success":true})));
+            assert!(
+                world
+                    .hub
+                    .prompt(
+                        &owner.key,
+                        &json!("r"),
+                        &id,
+                        &json!({"text":"my text"}),
+                        None
+                    )
+                    .is_none()
+            );
+            let prompt = terminal.try_recv().unwrap();
+            assert_eq!(prompt["type"], "prompt");
+            let reply = if outcome == "rejected" {
+                json!({"type":"reply","id":prompt["id"],"error":"private failure"})
+            } else {
+                json!({"type":"reply","id":prompt["id"],"result":{"queued":outcome=="steer"}})
+            };
+            world.hub.local(2, &reply);
+            assert_eq!(world.hub.jobs.status()["jobs"], json!([]));
+            world.hub.local(1, &reply);
+            if matches!(outcome, "rejected" | "steer") {
+                assert_eq!(world.hub.jobs.status()["jobs"], json!([]));
+                continue;
+            }
+            assert_eq!(world.hub.jobs.status()["jobs"][0]["state"], "running");
+            world.hub.local(1, &event(json!({"type":"agent_started"})));
+            if outcome == "interrupted" {
+                world.hub.local_closed(1);
+            } else {
+                world.hub.local(1, &event(json!({"type":"agent_settled","success":outcome=="finished","aborted":outcome=="cancelled"})));
+            }
+            assert_eq!(world.hub.jobs.status()["jobs"][0]["state"], outcome);
+            assert_eq!(world.hub.jobs.status()["jobs"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_local_mac_turn_needs_opt_in_and_its_own_socket() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let begin = json!({"type":"track_mac","tenant":"tn"});
+        let finished = json!({"type":"finish_mac","state":"finished"});
+        world.hub.local(1, &begin);
+        assert_eq!(world.hub.jobs.status()["jobs"], json!([]));
+        world.enable_jobs();
+        world
+            .hub
+            .local(2, &json!({"type":"track_mac","tenant":"other"}));
+        assert_eq!(world.hub.jobs.status()["jobs"], json!([]));
+        world.hub.local(2, &begin);
+        world
+            .hub
+            .local(2, &json!({"type":"track_vm","tenant":"tn"}));
+        world.hub.local(2, &begin);
+        world.hub.local(3, &finished);
+        world
+            .hub
+            .local(2, &json!({"type":"finish_vm","state":"finished"}));
+        let status = world.hub.jobs.status();
+        assert_eq!(status["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(status["jobs"][0]["state"], "running");
+        assert_eq!(status["jobs"][0]["environment"], "mac");
+        world.hub.local(2, &finished);
+        world.hub.local_closed(2);
+        assert_eq!(world.hub.jobs.status()["jobs"][0]["state"], "finished");
+        world.hub.local(3, &begin);
+        world.hub.local_closed(3);
+        assert_eq!(world.hub.jobs.status()["jobs"][0]["state"], "interrupted");
+    }
+
+    #[test]
+    fn jobs_from_garden_require_the_paired_tenant_and_the_original_socket() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let begin = json!({"type":"track_vm","tenant":"tn"});
+        world.hub.local(2, &begin);
+        assert_eq!(world.hub.jobs.status()["enabled"], false);
+        world.enable_jobs();
+        world
+            .hub
+            .local(2, &json!({"type":"track_vm","tenant":"other"}));
+        assert_eq!(world.hub.jobs.status()["jobs"], json!([]));
+        world.hub.local(2, &begin);
+        assert_eq!(
+            world.hub.jobs.status()["jobs"][0]["environment"],
+            "workspace_vm"
+        );
+        let end = json!({"type":"finish_vm","state":"finished"});
+        world.hub.local(3, &end);
+        assert_eq!(world.hub.jobs.status()["jobs"][0]["state"], "running");
+        world.hub.local(2, &end);
+        world.hub.local_closed(2);
+        assert_eq!(world.hub.jobs.status()["jobs"][0]["state"], "finished");
+        world.hub.local(4, &begin);
+        world.hub.local_closed(4);
+        assert_eq!(world.hub.jobs.status()["jobs"][0]["state"], "interrupted");
+        world.hub.listed(None);
+        assert_eq!(world.hub.jobs.status()["enabled"], false);
+        assert_eq!(world.hub.jobs.status()["jobs"], json!([]));
+    }
+
+    #[test]
+    fn a_model_is_confirmed_before_pi_receives_the_text() {
+        for provider in [models::CHATGPT, "openai", "openai-codex", ""] {
+            let owner = phone();
+            let mut world = World::new(&[&owner]);
+            let (id, mut child) = world.child_session();
+            world.checked_prompt(&owner, &id, true);
+            let first = child.try_recv().unwrap();
+            assert_eq!(first["type"], "get_state");
+            assert!(!first.to_string().contains("my text"));
+            assert!(child.try_recv().is_err());
+            let reply = json!({"id":first["id"],"success":true,"data":{
+                "sessionFile":world.hub.sessions[&id].path,
+                "model":{"provider":provider,"id":"same"}
+            }});
+            world.hub.child_answered(&id, &reply);
+            if provider == models::CHATGPT {
+                let actual = child.try_recv().unwrap();
+                assert_eq!(actual["type"], "prompt");
+                assert_eq!(actual["message"], "my text");
+                world
+                    .hub
+                    .child_answered(&id, &json!({"id":actual["id"],"success":true}));
+                assert_eq!(world.answers(&owner, "r").unwrap()["result"]["session"], id);
+            } else {
+                assert_eq!(
+                    world.answers(&owner, "r").unwrap()["error"]["code"],
+                    "model_unavailable"
+                );
+            }
+            world.hub.child_answered(&id, &reply);
+            assert!(child.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_existing_phone_sees_the_same_plan_in_a_terminal_and_a_resumed_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let _fixture = models::PROBE_FIXTURE.lock().await;
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let (id, mut child) = world.child_session();
+        let request = json!({"method":"models.list","id":"read","params":{"session":id}});
+        let pi = world._directory.path().join("pi");
+        std::fs::create_dir_all(&world.hub.directory).unwrap();
+        std::fs::write(&pi, r#"#!/bin/sh
+            case "$*" in
+                *"auth check --json")
+                    echo '{"provider":"openai-chatgpt","status":"ready","authType":"oauth"}';;
+                *"--mode rpc")
+                    read -r request
+                    echo '{"id":"catalog","type":"response","success":true,"data":{"models":[{"provider":"openai-chatgpt","id":"same","name":"Signed in","metadata":"extra"}]}}';;
+                *) exit 1;;
+            esac
+        "#).unwrap();
+        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o700)).unwrap();
+        world.hub.pi = pi;
+        let data = json!({
+            "current":{"provider":models::CHATGPT,"id":"same"},
+            "models":[{"provider":"openai","id":"same","name":"API","hint":"private"},
+                      {"provider":models::CHATGPT,"id":"cached"}]
+        });
+        for terminal in [false, true] {
+            if terminal {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                world.hub.sessions.get_mut(&id).unwrap().driver = Driver::Terminal(1);
+                world.hub.locals.insert(1, tx);
+                world.hub.request(1, &owner.key, &request);
+                let ask = rx.try_recv().unwrap();
+                assert_eq!(ask["type"], "models");
+                world
+                    .hub
+                    .local(1, &json!({"type":"reply","id":ask["id"],"result":data}));
+            } else {
+                world.hub.request(1, &owner.key, &request);
+                let ask = child.try_recv().unwrap();
+                assert_eq!(ask["type"], "get_available_models");
+                world
+                    .hub
+                    .child_answered(&id, &json!({"id":ask["id"],"success":true,"data":data}));
+            }
+            let reply = tokio::time::timeout(Duration::from_secs(10), world._inputs.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let Input::Finished {
+                phone,
+                id: request_id,
+                answer,
+            } = reply
+            else {
+                panic!("catalog reply")
+            };
+            assert_eq!(phone, owner.key);
+            assert_eq!(request_id, "read");
+            assert_eq!(
+                answer.unwrap(),
+                json!({
+                    "current":data["current"],"signed_in":true,
+                    "models":[{"provider":"openai","id":"same","name":"API"},
+                              {"provider":models::CHATGPT,"id":"same","name":"Signed in"}]
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn browsing_a_dormant_plan_keeps_the_choice_for_the_resumed_worker() {
+        use std::os::unix::fs::PermissionsExt;
+        let _fixture = models::PROBE_FIXTURE.lock().await;
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let (id, _) = world.child_session();
+        world.hub.sessions.get_mut(&id).unwrap().driver = Driver::None;
+        world.hub.waits_for_terminals = Instant::now() - TERMINALS_ARRIVE;
+        let pi = world._directory.path().join("pi");
+        std::fs::create_dir_all(&world.hub.directory).unwrap();
+        std::fs::write(
+            &pi,
+            r#"#!/bin/sh
+            case "$*" in
+                *"auth check --json")
+                    echo '{"provider":"openai-chatgpt","status":"not_ready"}'
+                    exit 1;;
+                *"--mode json --list-models")
+                    echo '{"type":"model","provider":"openai","model":"other"}';;
+                *"--resume="*)
+                    read -r first
+                    printf '%s\n' "$@" "$first" > first-request
+                    echo '{}';;
+                *) exit 1;;
+            esac
+        "#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o700)).unwrap();
+        world.hub.pi = pi;
+        world.hub.request(
+            1,
+            &owner.key,
+            &json!({"method":"models.list","id":"list","params":{"session":id}}),
+        );
+        let answer = tokio::time::timeout(Duration::from_secs(10), world._inputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Input::Finished { answer, .. } = answer else {
+            panic!("expected a listing, not a worker")
+        };
+        let catalog = answer.unwrap();
+        assert_eq!(
+            catalog["current"],
+            json!({"provider":models::CHATGPT,"id":"same"})
+        );
+        assert_eq!(catalog["signed_in"], false);
+        assert_eq!(catalog["models"][0]["provider"], "openai");
+        assert!(matches!(world.hub.sessions[&id].driver, Driver::None));
+
+        // After a successful login, even a worker that picks a different
+        // default on resume must start pinned and receive no text yet.
+        world.checked_prompt(&owner, &id, true);
+        let _reply = tokio::time::timeout(Duration::from_secs(10), world._inputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let first = std::fs::read_to_string(world._directory.path().join("first-request")).unwrap();
+        assert!(first.contains(&format!(
+            "--resume={id}\n--provider=openai-chatgpt\n--model=same\n"
+        )));
+        assert!(first.contains("get_state"));
+        assert!(!first.contains("my text"));
+    }
+
+    #[tokio::test]
+    async fn an_old_phone_cannot_continue_a_plan_turn_after_logout() {
+        let _fixture = models::PROBE_FIXTURE.lock().await;
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let (id, mut child) = world.child_session();
+        world.hub.pi = world._directory.path().join("missing-pi");
+        let request =
+            json!({"method":"session.prompt","id":"send","params":{"session":id,"text":"test"}});
+        world.hub.request(1, &owner.key, &request);
+        let checked = tokio::time::timeout(Duration::from_secs(5), world._inputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        world.hub.handle(checked);
+        assert_eq!(
+            world.answers(&owner, "send").unwrap()["error"]["code"],
+            "chatgpt_login"
+        );
+        assert!(child.try_recv().is_err());
+    }
+
+    #[test]
+    fn signed_out_changed_and_unpaired_requests_do_not_reach_a_worker() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let (id, mut child) = world.child_session();
+        world.checked_prompt(&owner, &id, false);
+        assert_eq!(
+            world.answers(&owner, "r").unwrap()["error"]["code"],
+            "chatgpt_login"
+        );
+        world
+            .hub
+            .sessions
+            .get_mut(&id)
+            .unwrap()
+            .transcript
+            .select_model("openai", "same");
+        world.checked_prompt(&owner, &id, true);
+        assert_eq!(
+            world.answers(&owner, "r").unwrap()["error"]["code"],
+            "model_unavailable"
+        );
+        world.hub.host.as_mut().unwrap().clients.clear();
+        world.checked_prompt(&owner, &id, true);
+        assert!(world.answers(&owner, "r").is_none());
+        assert!(child.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_new_session_cannot_ignore_a_missing_or_invalid_choice() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let request = json!({"id":"c","method":"session.createWithModel","params":{"folder":"/","text":"test"}});
+        world.hub.request(1, &owner.key, &request);
+        assert_eq!(
+            world.answers(&owner, "c").unwrap()["error"]["code"],
+            "invalid"
+        );
+        assert!(world.hub.sessions.is_empty());
+    }
+
+    #[test]
+    fn both_a_terminal_and_a_child_receive_the_full_identity() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let (id, mut child) = world.child_session();
+        let choice = Choice {
+            provider: models::CHATGPT.into(),
+            id: "same".into(),
+        };
+        assert!(
+            world
+                .hub
+                .select_model(&owner.key, &json!("m"), &id, &choice)
+                .is_none()
+        );
+        let first = child.try_recv().unwrap();
+        assert_eq!(first["type"], "set_model");
+        assert_eq!(first["provider"], models::CHATGPT);
+        assert_eq!(first["modelId"], "same");
+        let (sender, mut terminal) = mpsc::unbounded_channel();
+        world.hub.locals.insert(1, sender);
+        world.hub.sessions.get_mut(&id).unwrap().driver = Driver::Terminal(1);
+        assert!(
+            world
+                .hub
+                .select_model(&owner.key, &json!("n"), &id, &choice)
+                .is_none()
+        );
+        let second = terminal.try_recv().unwrap();
+        assert_eq!(second["type"], "model");
+        assert_eq!(second["provider"], models::CHATGPT);
+        assert_eq!(second["model"], "same");
+        world.hub.sessions.get_mut(&id).unwrap().running = true;
+        assert!(matches!(
+            world
+                .hub
+                .select_model(&owner.key, &json!("b"), &id, &choice),
+            Some(Err(("busy", _)))
+        ));
+        assert!(terminal.try_recv().is_err());
     }
 
     fn answer(id: &str, approval: &str, verified: bool) -> Value {
@@ -2802,7 +4136,12 @@ mod tests {
         world.hub.sessions.insert(id.clone(), live);
         world.hub.starting.insert(
             id.clone(),
-            (owner.key.clone(), json!("start"), "run cargo test".into()),
+            FirstMessage {
+                phone: owner.key.clone(),
+                id: json!("start"),
+                text: "run cargo test".into(),
+                model: None,
+            },
         );
         world.hub.child_answered(
             &id,
