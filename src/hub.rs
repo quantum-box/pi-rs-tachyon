@@ -2083,6 +2083,12 @@ impl Hub {
             uuid::Uuid::new_v4()
         );
         command["id"] = json!(id);
+        if command["type"] == "prompt"
+            && let Some(live) = self.sessions.get_mut(session)
+            && matches!(live.driver, Driver::Child(_))
+        {
+            live.unanswered = Some(Instant::now());
+        }
         if let Some((phone, request)) = phone {
             if command["type"] == "prompt"
                 && self.sessions.get(session).is_some_and(|live| !live.running)
@@ -2751,6 +2757,7 @@ impl Hub {
                 }
                 live.settle();
                 live.prompted = None;
+                live.unanswered = None;
                 if matches!(live.driver, Driver::Child(_) | Driver::Closing) {
                     live.driver = Driver::None;
                 }
@@ -2873,6 +2880,13 @@ impl Hub {
             return;
         };
         if own.starts_with("prompt:") {
+            if let Some(live) = self.sessions.get_mut(session)
+                && live.unanswered.take().is_some()
+                && !live.running
+            {
+                // Its run is about to start.
+                live.prompted = Some(Instant::now());
+            }
             let accepted = value["success"] == true
                 && self
                     .host
@@ -2969,6 +2983,7 @@ impl Hub {
             }
             Some("agent_started" | "agent_start") => {
                 live.prompted = None;
+                live.unanswered = None;
                 if !std::mem::replace(&mut live.running, true) {
                     live.emit_state();
                 }
@@ -3667,6 +3682,7 @@ mod tests {
                 review: Default::default(),
                 used: Instant::now(),
                 prompted: None,
+                unanswered: None,
                 notices: Notices::default(),
                 bot: None,
                 length: 0,
@@ -5742,6 +5758,45 @@ done
         assert!(args.contains("--permission-mode=default"));
         // Nobody answered the trust question for this folder.
         assert!(args.contains("--setting-sources=user"));
+    }
+
+    /// Opening a long conversation on a busy computer can outlast every other
+    /// wait. The message that it is opened for is not lost meanwhile.
+    #[test]
+    fn a_child_that_has_not_answered_yet_is_not_idle() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let (child, mut heard) = mpsc::unbounded_channel();
+        let _ = world.waiting_session("bash");
+        let id = "s".to_owned();
+        let live = world.hub.sessions.get_mut(&id).unwrap();
+        live.settle();
+        live.driver = Driver::Child(child);
+        world.hub.ask_child(
+            &id,
+            Some((&owner.key, &json!("p"))),
+            json!({"type":"prompt","message":"hi"}),
+        );
+        let long_ago = Instant::now() - IDLE_CHILD * 3;
+        let live = world.hub.sessions.get_mut(&id).unwrap();
+        (live.used, live.unanswered) = (long_ago, Some(long_ago));
+        world.hub.sweep();
+        assert!(matches!(world.hub.sessions[&id].driver, Driver::Child(_)));
+        // Between the answer and the start of the run it is at work, too.
+        let asked = heard.try_recv().unwrap();
+        world.hub.child(
+            &id,
+            Some(json!({"type":"response","id":asked["id"],"success":true,"data":{}})),
+        );
+        assert!(world.hub.sessions[&id].busy());
+        for kind in ["agent_start", "agent_settled"] {
+            world.hub.child(&id, Some(json!({"type":kind})));
+        }
+        let live = world.hub.sessions.get_mut(&id).unwrap();
+        assert!(!live.busy());
+        live.used = long_ago;
+        world.hub.sweep();
+        assert!(matches!(world.hub.sessions[&id].driver, Driver::Closing));
     }
 
     #[tokio::test(flavor = "multi_thread")]

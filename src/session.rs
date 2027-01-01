@@ -52,6 +52,8 @@ pub(crate) struct Live {
     pub used: Instant,
     /// A message was handed over and its run has not been reported yet.
     pub prompted: Option<Instant>,
+    /// A message that the child has not answered yet.
+    pub unanswered: Option<Instant>,
     pub notices: crate::notices::Notices,
     /// Work for a Tachyon Bot: phones read it and change nothing.
     pub bot: Option<Bot>,
@@ -89,6 +91,7 @@ impl Live {
             review: Default::default(),
             used: Instant::now(),
             prompted: None,
+            unanswered: None,
             notices: Default::default(),
             bot: None,
             length: 0,
@@ -133,6 +136,10 @@ impl Live {
             || self
                 .prompted
                 .is_some_and(|since| since.elapsed() < Duration::from_secs(10))
+            // Opening a long conversation on a busy computer takes its time.
+            || self
+                .unanswered
+                .is_some_and(|since| since.elapsed() < Duration::from_secs(120))
     }
 
     pub fn state(&self) -> &'static str {
