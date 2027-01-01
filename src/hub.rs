@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::account::Account;
 use crate::approval::{self, Decision};
+use crate::bot::{self, Bot};
 use crate::cipher::{Channel, Handshake};
 use crate::gate::{Gate, Mode};
 use crate::jobs::{self, Jobs};
@@ -144,8 +145,16 @@ struct Known {
     id: String,
     title: Option<String>,
     folder: PathBuf,
+    bot: Option<Bot>,
 }
-type Catalog = Arc<Mutex<HashMap<PathBuf, Option<Known>>>>;
+
+/// What the stored sessions were when they were last read.
+#[derive(Clone, Default)]
+struct Catalog {
+    read: Arc<Mutex<HashMap<PathBuf, Option<Known>>>>,
+    /// Where the worker for Bots keeps its conversations.
+    bots: PathBuf,
+}
 
 struct Hub {
     directory: PathBuf,
@@ -176,6 +185,9 @@ struct Hub {
     pairing: Option<Pairing>,
     pairing_ended: Option<Instant>,
     catalog: Catalog,
+    /// The conversations of Bots that phones were told of, and whether a
+    /// change still has to be told.
+    bots: (Vec<(PathBuf, Bot)>, bool),
     instance: String,
     connected: bool,
     problem: Option<String>,
@@ -244,7 +256,11 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
         asked: HashMap::new(),
         pairing: None,
         pairing_ended: None,
-        catalog: Catalog::default(),
+        catalog: Catalog {
+            bots: bot::root(),
+            ..Catalog::default()
+        },
+        bots: Default::default(),
         instance: uuid::Uuid::new_v4().to_string(),
         connected: false,
         problem: None,
@@ -865,7 +881,10 @@ impl Hub {
     fn terminal_open(&mut self, local: u64, value: &Value) {
         self.terminal_left(local);
         let path = PathBuf::from(value["path"].as_str().unwrap_or_default());
-        let loaded = tokio::task::block_in_place(|| Live::load(&path));
+        let root = self.catalog.bots.clone();
+        let loaded = tokio::task::block_in_place(|| {
+            Live::load(&path).map(|live| live.for_bot(Bot::of(&root, &path)))
+        });
         let Ok(mut live) = loaded else {
             self.tell(local, json!({"type":"unavailable"}));
             return;
@@ -1460,6 +1479,21 @@ impl Hub {
         params: &Value,
     ) -> Option<Answer> {
         let session = params["session"].as_str().unwrap_or_default().to_owned();
+        if matches!(
+            method,
+            "session.prompt"
+                | "session.promptWithModel"
+                | "session.abort"
+                | "session.model"
+                | "session.mode"
+                | "models.list"
+        ) && self.live(&session).is_ok_and(|live| live.bot.is_some())
+        {
+            return Some(Err((
+                "invalid",
+                "a Bot asked for this work; continue it there".into(),
+            )));
+        }
         if matches!(method, "session.prompt" | "models.list") && self.must_wait(&session) {
             self.later.entry(session).or_default().push(Later {
                 phone: phone.to_owned(),
@@ -1483,6 +1517,10 @@ impl Hub {
                 self.beside(phone, id, move || {
                     let mut folders: Vec<PathBuf> = Vec::new();
                     for known in sessions(&catalog) {
+                        // No session starts in the clone of a Bot's work.
+                        if known.bot.is_some() {
+                            continue;
+                        }
                         if !folders.contains(&known.folder) && known.folder.is_dir() {
                             folders.push(known.folder);
                         }
@@ -1520,8 +1558,13 @@ impl Hub {
                             known.title.as_deref(),
                             &known.folder,
                             Some(known.modified),
-                            "idle",
+                            if known.bot.as_ref().is_some_and(|bot| bot.running) {
+                                "running"
+                            } else {
+                                "idle"
+                            },
                             false,
+                            known.bot.as_ref(),
                         );
                         listed.insert(known.id, summary);
                     }
@@ -1638,7 +1681,8 @@ impl Hub {
                     sessions(&catalog);
                     path_of(&catalog, id)
                 })?;
-                Live::load(&path).ok()
+                let live = Live::load(&path).ok()?;
+                Some(live.for_bot(Bot::of(&catalog.bots, &path)))
             })
             .filter(|live| live.id == id)
             .ok_or_else(missing)?;
@@ -1816,7 +1860,7 @@ impl Hub {
         let known = tokio::task::block_in_place(|| {
             sessions(&catalog)
                 .iter()
-                .any(|known| known.folder == folder)
+                .any(|known| known.bot.is_none() && known.folder == folder)
         });
         if !known || !folder.is_dir() {
             return Err(("not_found", "this folder is not available".into()));
@@ -1874,6 +1918,8 @@ impl Hub {
                 used: Instant::now(),
                 prompted: Some(Instant::now()),
                 notices: Notices::for_phone(),
+                bot: None,
+                length: 0,
             },
         );
         self.ask_child(&session, None, json!({"type":"get_state"}));
@@ -2808,6 +2854,7 @@ impl Hub {
                 _ => None,
             })
             .collect();
+        self.follow_bots(&watched);
         for live in self.sessions.values_mut() {
             if !live.busy()
                 && matches!(live.driver, Driver::Child(_))
@@ -2819,8 +2866,62 @@ impl Hub {
         self.sessions.retain(|id, live| {
             !matches!(live.driver, Driver::None)
                 || watched.contains(id)
-                || live.used.elapsed() < UNUSED_SESSION
+                // The worker goes on writing what nobody follows here.
+                || (live.bot.is_none() && live.used.elapsed() < UNUSED_SESSION)
         });
+    }
+
+    /// The worker for Bots tells nothing by itself: see what it wrote.
+    fn follow_bots(&mut self, watched: &[String]) {
+        if !self
+            .phones
+            .values()
+            .any(|phone| matches!(phone, Phone::Ready { .. }))
+        {
+            return;
+        }
+        let root = self.catalog.bots.clone();
+        // A new file has no message yet. Phones hear of it a second later.
+        if std::mem::take(&mut self.bots.1) {
+            self.sessions_changed();
+        }
+        let mut found: Vec<_> = bot::files(&root)
+            .into_iter()
+            .filter_map(|path| Some((path.clone(), Bot::of(&root, &path)?)))
+            .collect();
+        found.sort_by(|left, right| left.0.cmp(&right.0));
+        if found != self.bots.0 {
+            self.bots = (found, true);
+        }
+        for id in watched {
+            let Some(live) = self.sessions.get_mut(id) else {
+                continue;
+            };
+            if live.bot.is_none() || !matches!(live.driver, Driver::None) {
+                continue;
+            }
+            let Some(bot) = Bot::of(&root, &live.path) else {
+                continue;
+            };
+            let length = live.path.metadata().map_or(0, |found| found.len());
+            let mut rebuild = false;
+            if length != live.length
+                && let Ok(session) =
+                    tokio::task::block_in_place(|| pi_rs_core::Session::snapshot(&live.path))
+            {
+                live.length = length;
+                for record in session.branch() {
+                    rebuild |= live.transcript.apply(record) == Applied::Rebuild;
+                }
+            }
+            if std::mem::replace(&mut live.running, bot.running) != bot.running {
+                live.emit_state();
+            }
+            live.bot = Some(bot);
+            if rebuild {
+                self.rebuild(id);
+            }
+        }
     }
 
     /// Keep the Mac from sleeping by itself while a phone's work runs.
@@ -2829,8 +2930,13 @@ impl Hub {
             .host
             .as_ref()
             .is_some_and(|host| !host.clients.is_empty());
-        let busy =
-            phone && (self.workspace.running() || self.sessions.values().any(|live| live.running));
+        let busy = phone
+            && (self.workspace.running()
+                || self
+                    .sessions
+                    .values()
+                    // The worker for Bots keeps the Mac awake itself.
+                    .any(|live| live.running && live.bot.is_none()));
         if !busy {
             if let Some(mut child) = self.awake.take() {
                 let _ = child.kill();
@@ -2915,11 +3021,14 @@ pub(crate) fn clean_label(label: &str) -> String {
 
 fn path_of(catalog: &Catalog, id: &str) -> Option<PathBuf> {
     let catalog = catalog
+        .read
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     catalog
         .iter()
-        .find(|(_, known)| known.as_ref().is_some_and(|known| known.id == id))
+        .filter_map(|(path, known)| Some((path, known.as_ref().filter(|known| known.id == id)?)))
+        // The sandbox writes a Bot's file: it cannot stand in for another.
+        .min_by_key(|(_, known)| known.bot.is_some())
         .map(|(path, _)| path.clone())
 }
 
@@ -2947,11 +3056,14 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
             path.extension()
                 .is_some_and(|extension| extension == "jsonl")
         })
+        .chain(bot::files(&catalog.bots))
         .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
         .collect();
     files.sort_by(|left, right| right.cmp(left));
     files.truncate(200);
+    let bots = &catalog.bots;
     let mut catalog = catalog
+        .read
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     catalog.retain(|path, _| files.iter().any(|(_, file)| file == path));
@@ -2961,18 +3073,36 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
             .and_then(Option::as_ref)
             .is_some_and(|known| known.modified == *modified);
         if !fresh {
-            let known = Live::load(path).ok().map(|live| Known {
-                modified: *modified,
-                id: live.id,
-                title: live.transcript.title,
-                folder: live.folder,
-            });
+            let known = Live::load(path)
+                .ok()
+                .map(|live| live.for_bot(Bot::of(bots, path)))
+                .map(|live| Known {
+                    modified: *modified,
+                    id: live.id,
+                    title: live.transcript.title,
+                    folder: live.folder,
+                    bot: live.bot,
+                });
             catalog.insert(path.clone(), known);
+        } else if let Some(Some(known)) = catalog.get_mut(path)
+            && known.bot.is_some()
+        {
+            // A turn starts and ends without a change of the file.
+            known.bot = Bot::of(bots, path);
         }
     }
-    files
+    let known: Vec<Known> = files
         .iter()
         .filter_map(|(_, path)| catalog.get(path).cloned().flatten())
+        .collect();
+    let own: std::collections::HashSet<String> = known
+        .iter()
+        .filter(|known| known.bot.is_none())
+        .map(|known| known.id.clone())
+        .collect();
+    known
+        .into_iter()
+        .filter(|known| known.bot.is_none() || !own.contains(&known.id))
         // A session nobody wrote in is not worth showing.
         .filter(|known| known.title.is_some())
         .collect()
@@ -3040,7 +3170,11 @@ mod tests {
                 asked: HashMap::new(),
                 pairing: None,
                 pairing_ended: None,
-                catalog: Catalog::default(),
+                catalog: Catalog {
+                    bots: directory.path().join("bots"),
+                    ..Catalog::default()
+                },
+                bots: Default::default(),
                 instance: "i".into(),
                 connected: true,
                 problem: None,
@@ -3088,6 +3222,8 @@ mod tests {
                 used: Instant::now(),
                 prompted: None,
                 notices: Notices::default(),
+                bot: None,
+                length: 0,
             };
             let request = json!({"toolName":tool,"args":{"command":"make"}}).to_string();
             assert_eq!(live.ask(json!("d"), &request, true), None);
@@ -4469,6 +4605,109 @@ else:
         live.prompted = Some(Instant::now());
         world.hub.sweep();
         assert!(matches!(world.hub.sessions["s"].driver, Driver::Child(_)));
+    }
+
+    #[test]
+    fn a_phone_reads_the_work_of_a_bot_and_changes_nothing() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let root = world.hub.catalog.bots.clone();
+        let path = bot::tests::conversation(&root, "W1");
+        let say = |text: &str| {
+            let mut session = pi_rs_core::Session::open(&path).unwrap();
+            session
+                .append_user_with_images(text.into(), Vec::new(), None)
+                .unwrap();
+            session.session_id().to_string()
+        };
+        let id = say("Fix the login\nplease");
+        assert!(world.join(1, &owner));
+
+        bot::tests::start_turn(&root, "W1");
+        let listed = |world: &World| {
+            sessions(&world.hub.catalog)
+                .into_iter()
+                .find(|known| known.id == id)
+                .unwrap()
+        };
+        let known = listed(&world);
+        assert_eq!(known.title.as_deref(), Some("Fix the login"));
+        assert!(known.bot.as_ref().unwrap().running);
+        // Its clone is no place for a new session.
+        let folder = json!({"folder":known.folder});
+        assert!(world.hub.known_folder(&folder).is_err());
+
+        let opened = world.hub.open(1, &id, &json!({})).unwrap();
+        assert_eq!(opened["session"]["state"], "running");
+        assert_eq!(opened["session"]["folder_name"], "app");
+        assert_eq!(opened["session"]["bot"], json!({"pull_request":null}));
+        assert_eq!(opened["items"].as_array().unwrap().len(), 1);
+
+        for (method, more) in [
+            ("session.prompt", json!({"text":"go on"})),
+            (
+                "session.promptWithModel",
+                json!({"text":"go on","provider":models::CHATGPT,"id":"m"}),
+            ),
+            ("session.abort", json!({})),
+            ("session.model", json!({"provider":"openai","id":"m"})),
+            ("session.mode", json!({"mode":"auto","verified":true})),
+            ("models.list", json!({})),
+        ] {
+            let mut params = more;
+            params["session"] = json!(id);
+            let request = json!({"id":method,"method":method,"params":params});
+            assert!(
+                matches!(
+                    world
+                        .hub
+                        .perform(1, &owner.key, &json!("x"), method, &request["params"]),
+                    Some(Err(("invalid", _)))
+                ),
+                "{method}"
+            );
+            assert!(matches!(world.hub.sessions[&id].driver, Driver::None));
+        }
+
+        // What the worker writes reaches the phone that looks.
+        let before = world.hub.sessions[&id].transcript.seq();
+        let epoch = world.hub.sessions[&id].transcript.epoch().to_owned();
+        say("And the logout");
+        bot::tests::end_turn(&root);
+        world.hub.sweep();
+        let live = &world.hub.sessions[&id];
+        assert_eq!(live.state(), "idle");
+        let sent = live.transcript.since(&epoch, before).unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].1["item"]["text"], "And the logout");
+        assert_eq!(sent[1].1["state"], "idle");
+        world.hub.sweep();
+        assert_eq!(world.hub.sessions[&id].transcript.seq(), before + 2);
+        assert!(!listed(&world).bot.unwrap().running);
+
+        // Nobody looks: the file is read again next time.
+        world.hub.phones.clear();
+        world.hub.sweep();
+        assert!(world.hub.sessions.is_empty());
+    }
+
+    #[test]
+    fn phones_hear_when_the_work_of_a_bot_starts_and_ends() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        let root = world.hub.catalog.bots.clone();
+        let mut told = || {
+            let before = world.said.len();
+            world.hub.follow_bots(&[]);
+            world.said.len() - before
+        };
+        assert_eq!(told(), 0);
+        bot::tests::conversation(&root, "W1");
+        bot::tests::start_turn(&root, "W1");
+        assert_eq!((told(), told(), told()), (0, 1, 0));
+        bot::tests::end_turn(&root);
+        assert_eq!((told(), told(), told()), (0, 1, 0));
     }
 
     #[test]

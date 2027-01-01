@@ -186,7 +186,16 @@ resumes with the verified provider and model and checks the worker's state.
 It does not send the prompt if the account is missing or the selected
 provider or model changed. Keep the draft on the phone for the user to retry.
 
-`Session` is `{"id","title","folder","folder_name","updated_at":ms,"state":"idle"|"running"|"waiting","in_terminal":bool}`.
+`Session` is `{"id","title","folder","folder_name","updated_at":ms,"state":"idle"|"running"|"waiting","in_terminal":bool,"bot"?}`.
+
+`bot` is there for work that a Tachyon Bot asked this Mac to do with
+`tachyon worker own`. It is `{"pull_request":"https://github.com/..."|null}`.
+Phones only read such a session: `session.open`, `session.close` and
+`session.diff` work, and everything that would continue, stop or change it is
+refused with `invalid`. Only the worker continues it, in its sandbox. The Mac
+reads its file once a second while a phone has it open, so replies arrive
+whole. `folder_name` is the repository's name. `hello` does not offer its
+folder for a new session.
 
 `session.open` subscribes to one session and answers
 `{"session":Session,"epoch","seq","reset":bool,"items":[Item],"events":[Event],"approvals":[Approval],"model":{"provider","id"}|null,"mode":"auto"|"confirm","aiReview":bool}`.

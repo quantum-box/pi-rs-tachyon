@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::approval;
+use crate::bot::Bot;
 use crate::models::Choice;
 use crate::transcript::{Call, Transcript, describe};
 
@@ -49,10 +50,15 @@ pub(crate) struct Live {
     /// A message was handed over and its run has not been reported yet.
     pub prompted: Option<Instant>,
     pub notices: crate::notices::Notices,
+    /// Work for a Tachyon Bot: phones read it and change nothing.
+    pub bot: Option<Bot>,
+    /// How much of a Bot's file was read.
+    pub length: u64,
 }
 
 impl Live {
     pub fn load(path: &Path) -> Result<Self> {
+        let length = path.metadata()?.len();
         let session = pi_rs_core::Session::snapshot(path)?;
         if session.host_binding().is_some() {
             return Err(Error::Session("this session belongs to a host".into()));
@@ -75,6 +81,8 @@ impl Live {
             used: Instant::now(),
             prompted: None,
             notices: Default::default(),
+            bot: None,
+            length,
         })
     }
 
@@ -112,7 +120,19 @@ impl Live {
                 .ok(),
             self.state(),
             matches!(self.driver, Driver::Terminal(_)),
+            self.bot.as_ref(),
         )
+    }
+
+    /// Mark what belongs to a Bot. Its journal was written in the sandbox,
+    /// so the folder comes from where the file is.
+    pub fn for_bot(mut self, bot: Option<Bot>) -> Self {
+        if let Some(bot) = &bot {
+            self.folder.clone_from(&bot.work);
+            self.running = bot.running;
+        }
+        self.bot = bot;
+        self
     }
 
     fn changes_only_a_file(&self, tool: &str, args: &Value) -> bool {
@@ -295,15 +315,23 @@ pub(crate) fn summary(
     updated: Option<std::time::SystemTime>,
     state: &str,
     in_terminal: bool,
+    bot: Option<&Bot>,
 ) -> Value {
     let updated = updated
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |time| u64::try_from(time.as_millis()).unwrap_or(0));
-    json!({
+    let mut summary = json!({
         "id":id,"title":title.filter(|title| !title.is_empty()).unwrap_or("New session"),
         "folder":folder,"folder_name":folder_name(folder),
         "updated_at":updated,"state":state,"in_terminal":in_terminal
-    })
+    });
+    if let Some(bot) = bot {
+        if let Some(repository) = &bot.repository {
+            summary["folder_name"] = json!(repository);
+        }
+        summary["bot"] = json!({"pull_request":bot.pull_request});
+    }
+    summary
 }
 
 pub(crate) fn folder_name(folder: &Path) -> String {
@@ -587,6 +615,8 @@ mod tests {
             used: Instant::now(),
             prompted: None,
             notices: Default::default(),
+            bot: None,
+            length: 0,
         }
     }
 

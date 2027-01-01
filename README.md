@@ -100,6 +100,12 @@ Turn on notices in the app's Mac list. The phone then hears when a tool waits
 for permission, and when work it asked for is done, unless it shows that session
 already. A notice names only this Mac, never anything of the conversation.
 
+## Work for a Bot
+
+When `tachyon worker own` runs on this Mac, the phone also lists what Tachyon
+Bots asked it to do. Such a session can be read and its changes seen, also
+while it works. Continue it in the Bot's chat: only the worker writes to it.
+
 ## Coding Jobs
 
 Sharing is off by default. After pairing and running `pi-remote start`, run
