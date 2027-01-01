@@ -48,6 +48,15 @@ and the account stay in place.
 - Run `pi logout openai-chatgpt` on the Mac to sign out. To remove the phone's
   access to this Mac, see **Manage** below.
 
+## Pages of MCP servers
+
+Some MCP servers offer a page for the result of a tool (MCP Apps). In a pi
+conversation, the phone can open it below the tool. The page runs on the phone
+without its data or your sign-in; what it asks for goes through the MCP
+settings of the conversation's folder on this computer. A tool that is not
+marked as read-only asks you first. This needs a pi with `pi mcp app`.
+Claude Code conversations have no pages.
+
 ## Claude Code
 
 If Claude Code is installed on this computer, the phone also lists its

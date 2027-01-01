@@ -21,6 +21,7 @@ use crate::cipher::{Channel, Handshake};
 use crate::codex;
 use crate::gate::{Gate, Mode};
 use crate::jobs::{self, Jobs};
+use crate::mcp_app;
 use crate::models::{self, Choice};
 use crate::notices::{self, Notice, Notices, session_ref};
 use crate::power;
@@ -1455,7 +1456,8 @@ impl Hub {
                 | "session.archive"
                 | "session.delete"
                 | "approval.answer"
-        ) {
+        ) || (method == "session.app" && request["params"]["action"] == "call")
+        {
             let replies = self.replies.entry(phone.to_owned()).or_default();
             if let Some(held) = replies.answers.get(text) {
                 // Still running: its answer follows.
@@ -1531,6 +1533,7 @@ impl Hub {
                 | "session.abort"
                 | "session.model"
                 | "session.mode"
+                | "session.app"
                 | "models.list"
         ) && self.live(&session).is_ok_and(|live| live.bot.is_some())
         {
@@ -1695,6 +1698,28 @@ impl Hub {
                 self.put_away(phone, id, method, &session, params)
             }
             "approval.answer" => Some(self.decide(phone, &session, params)),
+            "session.app" => {
+                let (live, item) = match self.live(&session) {
+                    Ok(live) => (live, params["item"].as_str().unwrap_or_default()),
+                    Err(error) => return Some(Err(error)),
+                };
+                let Some(app) = live.transcript.app(item).cloned() else {
+                    return Some(Err(("not_found", "this page is no longer kept".into())));
+                };
+                let Some(request) = mcp_app::request(&app, params) else {
+                    return Some(Err(("invalid", "unknown action".into())));
+                };
+                let folder = live.folder.clone();
+                let (inputs, pi) = (self.inputs.clone(), self.pi.clone());
+                let (phone, id) = (phone.to_owned(), id.clone());
+                tokio::spawn(async move {
+                    let answer = mcp_app::answer(&pi, &folder, app, request)
+                        .await
+                        .map_err(|error| ("failed", error));
+                    let _ = inputs.send(Input::Finished { phone, id, answer });
+                });
+                None
+            }
             "session.diff" => {
                 let folder = match self.live(&session) {
                     Ok(live) => live.folder.clone(),
@@ -4247,6 +4272,80 @@ else:
             world.hub.child_answered(&id, &reply);
             assert!(child.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_page_reaches_its_own_server_and_calls_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        let (id, _child) = world.child_session();
+        let operation = uuid::Uuid::new_v4();
+        let live = world.hub.sessions.get_mut(&id).unwrap();
+        for event in [
+            json!({"type":"assistant","content":"","usage":null,"invocations":[{
+                "operation_id":operation,
+                "call":{"id":"c","name":"mcp__stock__show","arguments":"{\"n\":1}"}}]}),
+            json!({"type":"tool_finished","operation_id":operation,
+                "outcome":mcp_app::tests::outcome()}),
+        ] {
+            let record = live.transcript.next_record();
+            live.transcript.apply(
+                &serde_json::from_value(json!({"version":1,"id":record,"event":event})).unwrap(),
+            );
+        }
+        let pi = world._directory.path().join("pi");
+        let calls = world._directory.path().join("calls");
+        std::fs::write(
+            &pi,
+            format!(
+                r#"#!/bin/sh
+                echo "$PI_RS_MCP_APPS $3 $4 $5" >> '{0}'
+                read -r request; echo "$request" >> '{0}'
+                echo '{{"status":"page","html":"<p>"}}'
+            "#,
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o700)).unwrap();
+        world.hub.pi = pi;
+        let item = format!("t-{operation}");
+        let open = json!({"session":id,"item":item,"action":"open"});
+        let asked = world
+            .hub
+            .perform(1, &owner.key, &json!("open"), "session.app", &open);
+        assert!(asked.is_none());
+        let page = loop {
+            match world._inputs.recv().await.unwrap() {
+                Input::Finished { answer, .. } => break answer.unwrap(),
+                other => world.hub.handle(other),
+            }
+        };
+        assert_eq!(page["arguments"], json!({"n":1}));
+        assert_eq!(page["tool_result"]["content"][0]["text"], "3 left");
+        let call = json!({"session":id,"item":item,"action":"call","tool_name":"order"});
+        for _ in 0..2 {
+            let answer = world
+                .asks(&owner, "call", "session.app", call.clone())
+                .await;
+            assert_eq!(answer["result"]["status"], "page");
+        }
+        let calls = std::fs::read_to_string(calls).unwrap();
+        let lines: Vec<_> = calls.lines().collect();
+        assert_eq!(
+            lines.len(),
+            4,
+            "a repeated call is answered, not run: {calls}"
+        );
+        assert_eq!(lines[0], "1 mcp app stock");
+        assert!(lines[1].contains("ui://stock/view"), "{calls}");
+        let other = json!({"session":id,"item":"t-other","action":"open"});
+        let missing = world
+            .hub
+            .perform(1, &owner.key, &json!("other"), "session.app", &other);
+        assert!(matches!(missing, Some(Err(("not_found", _)))));
     }
 
     #[tokio::test]
