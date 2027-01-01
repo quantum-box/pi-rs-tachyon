@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::hub::DIALOG_TITLE;
 use crate::models::Choice;
-use crate::session::Start;
+use crate::session::{NEVER_STARTED, Start};
 use crate::transcript::DENIED;
 
 /// The provider that the phone is shown for Claude Code's models.
@@ -175,7 +175,9 @@ pub(crate) fn spawn(
     let lines = Arc::new(lines);
     let (own, mut replies) = mpsc::unbounded_channel::<Value>();
     let (heard, tell) = (worker.clone(), lines.clone());
-    let input = crate::session::run(command, folder, move |value| match value {
+    let started = |value: &Value| value["type"] == "control_response";
+    let input = crate::session::run(command, folder, started, move |value| match value {
+        Some(value) if value["type"] == NEVER_STARTED => tell(Some(value)),
         Some(value) => {
             let mut out = Out::default();
             heard

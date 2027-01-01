@@ -36,6 +36,8 @@ pub(crate) const DIALOG_TITLE: &str = "pi-rs:acp-permission";
 const PAIRING_LIFETIME: Duration = Duration::from_secs(5 * 60);
 /// A finished child keeps the session file; let go of it soon.
 const IDLE_CHILD: Duration = Duration::from_secs(10);
+/// A busy computer can take a while to start one.
+const STARTING_CHILD: Duration = Duration::from_secs(120);
 const UNUSED_SESSION: Duration = Duration::from_secs(30 * 60);
 const REMEMBERED: usize = 512;
 const TEXT_LIMIT: usize = 256 * 1024;
@@ -944,7 +946,7 @@ impl Hub {
             live.driver = Driver::None;
             live.used = Instant::now();
         }
-        self.fail_requests(&id, "pi-rs stopped before it answered");
+        self.fail_requests(&id, "the process stopped before it answered");
         self.sessions_changed();
     }
 
@@ -2685,7 +2687,7 @@ impl Hub {
                     }
                 }
             }
-            self.fail_requests(id, "pi-rs stopped before it answered");
+            self.fail_requests(id, "the process stopped before it answered");
             self.sessions_changed();
             self.resume_later();
             return;
@@ -3101,7 +3103,12 @@ impl Hub {
         for live in self.sessions.values_mut() {
             if !live.busy()
                 && matches!(live.driver, Driver::Child(_))
-                && live.used.elapsed() > IDLE_CHILD
+                && live.used.elapsed()
+                    > if self.starting.contains_key(&live.id) {
+                        STARTING_CHILD
+                    } else {
+                        IDLE_CHILD
+                    }
             {
                 live.driver = Driver::Closing;
             }
@@ -5492,7 +5499,7 @@ else:
         // A long answer can be stopped.
         world
             .asks(&owner, "4", "session.prompt", json!({
-                "session":session,"aiReview":true,"text":"Count from 1 to 2000, one number a line."
+                "session":session,"aiReview":true,"text":"Without any tool, write a story of 3000 words about a lighthouse."
             }))
             .await;
         world
@@ -5618,6 +5625,27 @@ done
         assert!(args.contains("--permission-mode=default"));
         // Nobody answered the trust question for this folder.
         assert!(args.contains("--setting-sources=user"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_start_is_not_idle() {
+        let owner = phone();
+        let (mut world, folder, _) = with_claude(&owner);
+        let program = world.hub.claude.clone().unwrap();
+        std::fs::write(&program, "#!/bin/sh\necho '{\"type\":\"note\"}'\nread -r line\necho 'No disk' >&2\nread -r line\n").unwrap();
+        world.hub.request(1, &owner.key, &json!({"id":"1","method":"session.createWithModel",
+            "params":{"folder":folder,"provider":claude::PROVIDER,"id":"opus","aiReview":true,"text":"Hi"}}));
+        let id = world.hub.starting.keys().next().unwrap().clone();
+        let live = world.hub.sessions.get_mut(&id).unwrap();
+        live.prompted = None;
+        live.used = Instant::now() - IDLE_CHILD * 3;
+        world.hub.sweep();
+        assert!(matches!(world.hub.sessions[&id].driver, Driver::Child(_)));
+        world.hub.sessions.get_mut(&id).unwrap().used = Instant::now() - STARTING_CHILD * 2;
+        world.until("the end", |hub| hub.starting.is_empty()).await;
+        // What it printed before its first answer does not hide the reason.
+        let answer = world.answers(&owner, "1").unwrap();
+        assert_eq!(answer["error"]["message"], "it did not start: No disk");
     }
 
     #[tokio::test(flavor = "multi_thread")]

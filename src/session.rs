@@ -451,13 +451,15 @@ pub(crate) fn spawn(
             command.env_remove("PI_RS_MODEL_TOKEN");
         }
     }
-    run(command, folder, lines)
+    run(command, folder, |_| true, lines)
 }
 
-/// Run a program that takes and prints one JSON value a line.
+/// Run a program that takes and prints one JSON value a line. `answers` knows
+/// the value that proves that it started.
 pub(crate) fn run(
     mut command: tokio::process::Command,
     folder: &Path,
+    answers: fn(&Value) -> bool,
     lines: impl Fn(Option<Value>) + Send + Sync + 'static,
 ) -> Result<mpsc::UnboundedSender<Value>> {
     let mut child = command
@@ -494,7 +496,7 @@ pub(crate) fn run(
                     break;
                 }
                 if let Ok(value) = serde_json::from_slice(&line) {
-                    answered = true;
+                    answered |= answers(&value);
                     lines(Some(value));
                 }
             }
