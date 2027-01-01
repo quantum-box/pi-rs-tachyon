@@ -20,13 +20,55 @@ Upstream Pi has no counterpart. macOS and Linux only.
    a tenant other than the CLI's active one.
 
 From then on, just use `pi`. A small background process connects while at least
-one phone is paired; without one, nothing is contacted. Everything is sealed
-between the Mac and the phone, so Tachyon's servers cannot read it.
+one phone is paired. The conversation, commands and files are sealed between
+the Mac and the phone. Sharing run states with Coding Jobs is optional.
+
+## Choose a model
+
+For ChatGPT plan usage, run `pi login openai-chatgpt` on the paired Mac.
+Approve plan usage in the browser, then refresh the model list on the phone.
+The account and workspace determine which models are available. The Mac checks
+the OAuth login with pi and sends the phone only model identifiers and names.
+An OpenAI API key or a Codex login does not enable this section.
+
+After updating the extension, run `pi-remote start` to switch an idle paired
+Mac to the installed version. If a turn is running, finish it first. Pairing
+and the account stay in place.
+
+- On a new conversation, choose the model before sending the first message.
+  Leaving the choice at the Mac's default continues to use its usual settings.
+- In an idle conversation, tap the current model or open the conversation menu.
+  Older phones use the menu and list the plan under `openai-chatgpt`.
+- If a terminal was already open before login and cannot use the new account,
+  open that session again on the Mac. Check the selected provider before sending.
+- Run `pi logout openai-chatgpt` on the Mac to sign out. To remove the phone's
+  access to this Mac, see **Manage** below.
+
+## Workspace VM on your Mac
+
+On an Apple Silicon Mac, install the VM-enabled edition of Garden first.
+It includes `vm_phone.py` and `bin/workspace-executor-linux-arm64` in the
+current Garden release. Sign in to ChatGPT separately in Garden. Run
+`pi-remote start` with the new extension while the Mac is idle, then
+reconnect from the paired iPhone. The app offers Workspace VM only when
+the Mac can use both installed components. The extension installs nothing.
+
+Choose a Garden model or leave the default. You can ask about text, request
+an edited copy or verify the setup with a generated challenge. You supply
+text and instructions. No Mac path, command or shell option is available in
+the VM request. One phone-initiated VM run can be active at a time. Cancelling
+asks Garden to dispose of it before another can start.
+
+The phone that started the run can review its last 20 summaries while the
+background process lives. Answers and edited text expire 30 minutes after
+completion. Unpairing removes that phone's history and stops its active work.
+The VM works with Coding Jobs sharing off. With sharing on, Coding Jobs
+receives the same random reference, environment, state and timestamps.
 
 ## Modes
 
-Update the Mac and the phone together. Choose a mode in the input bar, also
-before a new session starts:
+Update the Mac and the phone together. Choose a mode in the session's input bar,
+also before the first message of a new conversation:
 
 - **AI review (AI確認)** is the default. On Apple silicon with macOS 26 or
   later, build with an SDK that includes Foundation Models and enable Apple
@@ -57,6 +99,45 @@ A terminal-only turn is unchanged. Slash commands run only on the Mac.
 Turn on notices in the app's Mac list. The phone then hears when a tool waits
 for permission, and when work it asked for is done, unless it shows that session
 already. A notice names only this Mac, never anything of the conversation.
+
+## Coding Jobs
+
+Sharing is off by default. After pairing and running `pi-remote start`, run
+`pi-remote jobs on` on the Mac to share future phone-started turns and
+supported Garden VM runs with your Tachyon account in the paired tenant.
+Each job consists of a fresh random reference, its environment, start and
+update times, and its state. No prompts, output, paths, models, commands or
+session identifiers are included. Normal terminal sessions, steering an existing
+turn and rejected messages create no new job.
+
+To ask a single text question directly on this Mac, choose an exact model ID
+from the ChatGPT account. Enter the question on stdin. This command disables
+tools and does not save a pi conversation. Omit the tenant option to keep the
+run off Coding Jobs. If you opt in, pass the paired tenant explicitly.
+
+    pi-remote ask --list-models
+    pi-remote ask --model "$MODEL_ID" --report-tenant "$TACHYON_TENANT_ID"
+
+The second command requires a matching local tracking receipt before it starts.
+The Mac can finish while the server is offline. Check the receipt with
+the command below to confirm delivery.
+
+`pi-remote jobs` shows up to 20 recent entries, the number waiting to sync
+and the reason for any pause. A link opens the corresponding entry in
+Coding Jobs once the default Tachyon API confirms that exact update. Other
+deployments, paused entries and pending updates have no link.
+
+An older server may omit the Coding Jobs capability. In that case the Mac
+keeps the queue and checks again after one to five minutes. If the server
+explicitly disables sharing, the Mac keeps your local history and opt-in,
+discards pending uploads and stops collecting new jobs. When sharing becomes
+available, only jobs started after the next successful check are eligible.
+The latest reported status may be out of date while the Mac is asleep or
+offline. Replacing the registration, removing a paired phone or losing
+access clears the local queue and turns sharing off.
+
+`pi-remote jobs off` stops sending updates and clears the local history and
+pending queue. It does not delete entries already received by Tachyon.
 
 ## Manage
 

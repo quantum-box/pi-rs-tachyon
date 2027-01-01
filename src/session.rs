@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::approval;
+use crate::models::Choice;
 use crate::transcript::{Call, Transcript, describe};
 
 /// Who advances the session. Never two at once.
@@ -333,86 +334,44 @@ async fn first_words(mut errors: impl tokio::io::AsyncRead + Unpin) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) enum Start<'a> {
+    Resume(Option<&'a Choice>),
+    New(Option<&'a Choice>),
+}
+
 /// Start the process that advances a session for the phone. It asks the hub
 /// before a tool changes anything, and the hub knows whether to pass that on.
 pub(crate) fn spawn(
     pi: &Path,
     id: &str,
     folder: &Path,
-    resume: bool,
+    start: Start<'_>,
     lines: impl Fn(Option<Value>) + Send + Sync + 'static,
 ) -> Result<mpsc::UnboundedSender<Value>> {
-    let session = if resume {
-        vec![format!("--resume={id}")]
-    } else {
-        vec!["--session-id".into(), id.into()]
-    };
-    run(pi, folder, &session, lines)
-}
-
-/// How long pi may take to start and ask its providers for their models.
-const LISTING: Duration = Duration::from_secs(45);
-
-/// What a new session in `folder` could use: pi's list of models, and the
-/// provider and id of its default. The process that tells keeps no session.
-pub(crate) async fn folder_models(
-    pi: &Path,
-    folder: &Path,
-) -> std::result::Result<(Value, Option<(String, String)>), String> {
-    let (said, mut lines) = mpsc::unbounded_channel();
-    // Dropping it ends the process.
-    let commands = run(pi, folder, &["--no-session".into()], move |value| {
-        let _ = said.send(value);
-    })
-    .map_err(|error| error.to_string())?;
-    for command in ["get_state", "get_available_models"] {
-        let _ = commands.send(json!({"id":command,"type":command}));
-    }
-    let answers = async {
-        let mut current = None;
-        while let Some(Some(value)) = lines.recv().await {
-            if value["type"] == NEVER_STARTED {
-                let reason = value["reason"].as_str().unwrap_or_default();
-                return Err(format!("pi did not start: {reason}"));
-            }
-            match value["id"].as_str() {
-                Some("get_state") => {
-                    let model = &value["data"]["model"];
-                    current = model["provider"]
-                        .as_str()
-                        .zip(model["id"].as_str())
-                        .map(|(provider, id)| (provider.to_owned(), id.to_owned()));
-                }
-                Some("get_available_models") if value["success"] == true => {
-                    return Ok((value["data"].clone(), current));
-                }
-                Some("get_available_models") => {
-                    return Err(value["error"]
-                        .as_str()
-                        .unwrap_or("pi-rs could not list its models")
-                        .to_owned());
-                }
-                _ => {}
-            }
-        }
-        Err("pi-rs stopped before it answered".into())
-    };
-    tokio::time::timeout(LISTING, answers)
-        .await
-        .unwrap_or_else(|_| Err("pi-rs did not list its models in time".into()))
-}
-
-fn run(
-    pi: &Path,
-    folder: &Path,
-    session: &[String],
-    lines: impl Fn(Option<Value>) + Send + Sync + 'static,
-) -> Result<mpsc::UnboundedSender<Value>> {
-    let mut child = tokio::process::Command::new(pi)
+    let mut command = tokio::process::Command::new(pi);
+    command
         .env(crate::hooks::CHILD_ENV, "1")
         .args(["--mode", "rpc", "--acp-permissions", "--workspace"])
-        .arg(folder)
-        .args(session)
+        .arg(folder);
+    let selection = match start {
+        Start::Resume(model) => {
+            command.arg(format!("--resume={id}"));
+            model
+        }
+        Start::New(model) => {
+            command.arg("--session-id").arg(id);
+            model
+        }
+    };
+    if let Some(model) = selection {
+        command
+            .arg(format!("--provider={}", model.provider))
+            .arg(format!("--model={}", model.id));
+        if model.provider == crate::models::CHATGPT {
+            command.env_remove("PI_RS_MODEL_TOKEN");
+        }
+    }
+    let mut child = command
         .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -809,6 +768,37 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn the_model_choice_is_passed_as_two_literal_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let pi = folder.path().join("pi");
+        std::fs::write(&pi, "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\necho '{}'\n").unwrap();
+        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let model = Choice {
+            provider: crate::models::CHATGPT.into(),
+            id: "model --other".into(),
+        };
+        let (said, mut lines) = mpsc::unbounded_channel();
+        let _commands = spawn(
+            &pi,
+            "s",
+            folder.path(),
+            Start::New(Some(&model)),
+            move |value| {
+                let _ = said.send(value);
+            },
+        )
+        .unwrap();
+        assert_eq!(lines.recv().await.unwrap(), Some(json!({})));
+        let args = std::fs::read_to_string(folder.path().join("args")).unwrap();
+        assert!(
+            args.ends_with("--session-id\ns\n--provider=openai-chatgpt\n--model=model --other\n")
+        );
+        assert!(args.contains("--acp-permissions\n"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_program_that_does_not_start_says_why() {
         use std::os::unix::fs::PermissionsExt;
         let folder = tempfile::tempdir().unwrap();
@@ -820,7 +810,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
         let (said, mut lines) = mpsc::unbounded_channel();
-        let _commands = spawn(&pi, "s", folder.path(), false, move |value| {
+        let _commands = spawn(&pi, "s", folder.path(), Start::New(None), move |value| {
             let _ = said.send(value);
         })
         .unwrap();
@@ -830,35 +820,5 @@ mod tests {
             json!({"type":NEVER_STARTED,"reason":"No version is set"})
         );
         assert!(lines.recv().await.unwrap().is_none());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_folder_tells_its_models_without_a_session() {
-        use std::os::unix::fs::PermissionsExt;
-        let folder = tempfile::tempdir().unwrap();
-        let pi = folder.path().join("pi");
-        let answer = |works: bool| {
-            format!(
-                "#!/bin/sh\ncase \"$*\" in *--no-session*) ;; *) exit 1;; esac\nread a\nread b\n\
-                 echo '{}'\necho '{}'\ncat >/dev/null\n",
-                json!({"id":"get_state","success":true,
-                    "data":{"model":{"provider":"ollama","id":"alpha"}}}),
-                json!({"id":"get_available_models","success":works,"error":"no route",
-                    "data":{"models":[{"provider":"ollama","id":"beta"}]}}),
-            )
-        };
-        for works in [true, false] {
-            std::fs::write(&pi, answer(works)).unwrap();
-            std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let listed = folder_models(&pi, folder.path()).await;
-            if works {
-                let (models, current) = listed.unwrap();
-                assert_eq!(models["models"][0]["id"], "beta");
-                assert_eq!(current, Some(("ollama".into(), "alpha".into())));
-            } else {
-                assert_eq!(listed.unwrap_err(), "no route");
-            }
-        }
     }
 }
