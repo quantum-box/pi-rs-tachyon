@@ -87,7 +87,9 @@ app-server sign-in [for commercial or hosted services](https://learn.chatgpt.com
   conversation stays with Codex; within it you can change the model.
 - The modes below apply as they do to pi. Codex runs in its read-only sandbox.
   A command that only reads runs directly. File changes, commands that need
-  more, and the tools of MCP servers and apps ask.
+  more, and the tools of MCP servers and apps ask. The model itself requests
+  that approval. A small one may instead report that it could not write; tell it
+  to request approval then.
 - **Commands that you always allowed in Codex** (`~/.codex/rules`) run outside
   the sandbox without asking on the phone too. Codex offers no way to turn
   these rules off for one conversation. Remove the ones that are too broad.

@@ -6036,13 +6036,18 @@ done
         assert!(allowed.iter().any(|shown| shown["diff"].is_string()));
         assert!(folder.join("a.txt").exists());
 
+        // A small model may take the refusal of Codex's sandbox for an answer.
+        let hint = match agent {
+            Agent::Codex => ", and request approval, because the sandbox is read-only",
+            _ => "",
+        };
         world
             .asks(
                 &owner,
                 "2",
                 "session.prompt",
                 json!({"session":session,"aiReview":true,
-                    "text":"Run this shell command: touch b.txt"}),
+                    "text":format!("Run this shell command{hint}: touch b.txt")}),
             )
             .await;
         assert!(!allow(&mut world, &owner, &session, "b").await.is_empty());
