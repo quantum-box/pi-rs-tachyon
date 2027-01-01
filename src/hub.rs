@@ -5988,6 +5988,7 @@ done
         let programs = Programs::installed();
         world.hub.programs = programs.clone();
         world.hub.catalog.roots = agent::Roots::usual();
+        world.hub.catalog.roots.antigravity.gate = base.join("gate");
         // The phone only offers folders with a conversation. This one is not
         // among the owner's.
         let projects = base.join("claude/projects/-work");

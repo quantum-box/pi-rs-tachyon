@@ -1291,14 +1291,15 @@ pub(crate) async fn models(program: &Path, home: &Path) -> Option<Vec<Value>> {
         .then(|| rows(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// One model in each line: its name for commands, spaces, and its name for
-/// people.
+/// One model in each line: its name for commands, a tab or several spaces, and
+/// its name for people.
 fn rows(listed: &str) -> Vec<Value> {
     listed
         .lines()
         .filter_map(|line| {
-            let (id, name) = line.trim().split_once("  ")?;
-            if id.contains(char::is_whitespace) {
+            let (id, name) = line.trim().split_once(char::is_whitespace)?;
+            // A single space only separates words.
+            if !line.contains('\t') && !name.starts_with(' ') {
                 return None;
             }
             let choice = Choice::read(&json!({"provider":PROVIDER,"id":id}))?;
@@ -1786,10 +1787,14 @@ pub(crate) mod tests {
     #[test]
     fn models_are_read_from_their_list() {
         let listed = "Fetching available models...\n\
-                      gemini-4-neon-high            Gemini Neon (High)\nNot a model\n";
+                      gemini-4-neon-high\tGemini Neon (High)\n\
+                      gemini-4-neon-low            Gemini Neon (Low)\nNot a model\n";
         assert_eq!(
             rows(listed),
-            [json!({"provider":PROVIDER,"id":"gemini-4-neon-high","name":"Gemini Neon (High)"})]
+            [
+                json!({"provider":PROVIDER,"id":"gemini-4-neon-high","name":"Gemini Neon (High)"}),
+                json!({"provider":PROVIDER,"id":"gemini-4-neon-low","name":"Gemini Neon (Low)"}),
+            ]
         );
     }
 }
