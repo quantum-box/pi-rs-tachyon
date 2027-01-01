@@ -35,7 +35,13 @@ fn look(folder: &Path, home: Option<&Path>) -> Option<String> {
         // Settings kept in a repository of the home folder say nothing about the projects in it.
         .take_while(|parent| *parent == folder || Some(*parent) != home)
         .find(|parent| parent.join(".git").exists())
-        .and_then(|root| text(&directory(&root.join(".git"))?.join("config")))
+        .and_then(|root| {
+            settings(
+                &directory(&root.join(".git"))?.join("config"),
+                home,
+                &mut 10,
+            )
+        })
         .and_then(|config| remote(&config))
         .and_then(|url| name(&url));
     Some(remote.unwrap_or_default())
@@ -68,6 +74,33 @@ fn text(path: &Path) -> Option<String> {
         .read_to_string(&mut text)
         .ok()?;
     Some(text)
+}
+
+/// Git's settings with the files they include. At most `left` files are read,
+/// which also ends files that include each other.
+fn settings(path: &Path, home: Option<&Path>, left: &mut u8) -> Option<String> {
+    *left = left.checked_sub(1)?;
+    let mut all = String::new();
+    let mut include = false;
+    for line in text(path)?.lines() {
+        let plain = uncommented(line);
+        if plain.starts_with('[') {
+            include = plain.eq_ignore_ascii_case("[include]");
+        } else if include
+            && let Some((key, file)) = plain.split_once('=')
+            && key.trim().eq_ignore_ascii_case("path")
+        {
+            let file = file.trim().trim_matches('"');
+            let file = match (file.strip_prefix("~/"), home) {
+                (Some(rest), Some(home)) => home.join(rest),
+                _ => path.parent()?.join(file),
+            };
+            all += &settings(&file, home, left).unwrap_or_default();
+        }
+        all += line;
+        all.push('\n');
+    }
+    Some(all)
 }
 
 /// The address of `origin`, or else of the first remote.
@@ -111,7 +144,8 @@ fn name(url: &str) -> Option<String> {
         // git@github.com:owner/name.git
         None => url.split_once(':')?,
     };
-    let host = host.rsplit('@').next()?.split(':').next()?;
+    let address = host.rsplit('@').next()?;
+    let (host, port) = address.split_once(':').unwrap_or((address, ""));
     let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     let plain = |text: &str| {
@@ -120,7 +154,11 @@ fn name(url: &str) -> Option<String> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
     };
-    if !plain(host) || path.len() > 200 || !path.split('/').all(plain) {
+    if !plain(host)
+        || !port.bytes().all(|byte| byte.is_ascii_digit())
+        || path.len() > 200
+        || !path.split('/').all(plain)
+    {
         return None;
     }
     let host = host.to_ascii_lowercase();
@@ -128,7 +166,11 @@ fn name(url: &str) -> Option<String> {
     if host == "github.com" || host.starts_with("github.com-") {
         return path.contains('/').then(|| path.to_owned());
     }
-    Some(format!("{host}/{path}"))
+    Some(match port {
+        "" | "22" | "80" | "443" | "9418" => format!("{host}/{path}"),
+        // Another service on the same computer.
+        port => format!("{host}:{port}/{path}"),
+    })
 }
 
 #[cfg(test)]
@@ -154,6 +196,18 @@ mod tests {
             name("git@git.example.com:app.git").as_deref(),
             Some("git.example.com/app")
         );
+        for (url, expected) in [
+            (
+                "ssh://git@git.example.com:22/a/app",
+                "git.example.com/a/app",
+            ),
+            (
+                "ssh://git@git.example.com:2222/a/app",
+                "git.example.com:2222/a/app",
+            ),
+        ] {
+            assert_eq!(name(url).as_deref(), Some(expected));
+        }
         for url in [
             "",
             "/srv/git/app.git",
@@ -207,6 +261,10 @@ mod tests {
                 "{folder}"
             );
         }
+        let include = "[include]\n\tpath = ~/shared\n\tpath = config\n[core]\n";
+        write(home.join("shared"), config);
+        write(home.join("included/.git/config"), include);
+        assert_eq!(look(&home.join("included")).as_deref(), Some("acme/app"));
         write(home.join(".git/config"), config);
         write(home.join("local/.git/config"), "[core]\n\tbare = false\n");
         std::fs::create_dir_all(home.join("notes")).unwrap();
