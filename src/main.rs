@@ -10,6 +10,8 @@ mod approval;
 #[cfg(unix)]
 mod ask;
 #[cfg(unix)]
+mod bot;
+#[cfg(unix)]
 mod cipher;
 #[cfg(unix)]
 mod classifier;
