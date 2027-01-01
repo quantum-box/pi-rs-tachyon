@@ -112,7 +112,8 @@ already. A notice names only this Mac, never anything of the conversation.
 
 When `tachyon worker own` runs on this Mac, the phone also lists what Tachyon
 Bots asked it to do. Such a session can be read and its changes seen, also
-while it works. Continue it in the Bot's chat: only the worker writes to it.
+while it works. Only the worker writes to it: continue it in the Bot's chat, or
+in the app, which hands the message to Tachyon Cloud.
 
 ## Coding Jobs
 

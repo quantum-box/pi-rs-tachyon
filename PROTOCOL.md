@@ -199,8 +199,12 @@ provider or model changed. Keep the draft on the phone for the user to retry.
 `Session` is `{"id","title","folder","folder_name","updated_at":ms,"state":"idle"|"running"|"waiting","in_terminal":bool,"bot"?}`.
 
 `bot` is there for work that a Tachyon Bot asked this Mac to do with
-`tachyon worker own`. It is `{"pull_request":"https://github.com/..."|null}`.
-Phones only read such a session: `session.open`, `session.close` and
+`tachyon worker own`. It is
+`{"job":"...","pull_request":"https://github.com/..."|null}`. `job` is the
+Coding Job it started with. A phone continues the work with
+`POST /v1/ai/bot-work/{job}/messages` of Tachyon Cloud, which hands it to the
+worker. A Mac before 0.6.5 sends no `job`.
+Here phones only read such a session: `session.open`, `session.close` and
 `session.diff` work, as does `session.archive`, and everything that would
 continue, stop, change or delete it is refused with `invalid`. Only the worker continues it, in its sandbox. The Mac
 reads its file once a second while a phone has it open, so replies arrive
