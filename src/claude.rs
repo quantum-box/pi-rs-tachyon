@@ -1388,7 +1388,7 @@ mod tests {
         assert_eq!(peek.folder, Path::new("/work"));
         assert!(!peek.automatic);
         assert!(owns(root.path(), &path) && !owns(Path::new(""), &path));
-        assert_eq!(files(root.path()), [path.clone()]);
+        assert_eq!(files(root.path()), std::slice::from_ref(&path));
         assert_eq!(locate(root.path(), ID), Some(path));
     }
 
