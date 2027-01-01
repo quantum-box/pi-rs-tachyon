@@ -394,7 +394,9 @@ async fn stay_connected(
                 keys.filter(|_| matches),
             ));
             if !matches {
-                return Err(Error::Config("this Mac is no longer registered".into()));
+                return Err(Error::Config(
+                    "this computer is no longer registered".into(),
+                ));
             }
             let ticket = account.ticket(&host.tenant, &id, &host.public_key).await?;
             // Frames for phones of an earlier connection mean nothing now.
@@ -465,7 +467,7 @@ impl Hub {
                 self.phones.clear();
                 self.problem = problem.or_else(|| {
                     (ended == Some(Ended::Replaced))
-                        .then(|| "another pi-rs uses this Mac's registration".into())
+                        .then(|| "another pi-rs uses this computer's registration".into())
                 });
                 if let Some(pairing) = &mut self.pairing {
                     pairing.peer = None;
@@ -523,7 +525,7 @@ impl Hub {
                 let answer = if !ready || self.pi != pi {
                     Some(Err((
                         "chatgpt_login",
-                        "check the ChatGPT login on the Mac".into(),
+                        "check the ChatGPT login on the computer".into(),
                     )))
                 } else {
                     self.choose(&phone, &id, &method, &params)
@@ -957,7 +959,7 @@ impl Hub {
         }
         let account = self.account.clone();
         let known = self.host.clone();
-        let label = value["label"].as_str().unwrap_or("Mac").to_owned();
+        let label = value["label"].as_str().unwrap_or("Computer").to_owned();
         let tenant = value["tenant"].as_str().map(str::to_owned);
         let inputs = self.inputs.clone();
         tokio::spawn(async move {
@@ -971,7 +973,8 @@ impl Hub {
                     Some(host) if host.tenant == tenant => host,
                     Some(host) if !host.clients.is_empty() => {
                         return Err(Error::Config(
-                            "this Mac is paired in another tenant; remove its phones first".into(),
+                            "this computer is paired in another tenant; remove its phones first"
+                                .into(),
                         ));
                     }
                     _ => Host::new(label, tenant.clone())?,
@@ -1859,7 +1862,7 @@ impl Hub {
             {
                 return Some(Err((
                     "model_unavailable",
-                    "the model changed on the Mac".into(),
+                    "the model changed on the computer".into(),
                 )));
             }
             return self.prompt(phone, id, session, params, Some(choice));
@@ -1894,7 +1897,7 @@ impl Hub {
         if names_a_command(text) {
             return Some(Err((
                 "invalid",
-                "commands that start with / run on the Mac only".into(),
+                "commands that start with / run on the computer only".into(),
             )));
         }
         let mode = match params["mode"].as_str() {
@@ -2171,7 +2174,7 @@ impl Hub {
         if names_a_command(text) {
             return Some(Err((
                 "invalid",
-                "commands that start with / run on the Mac only".into(),
+                "commands that start with / run on the computer only".into(),
             )));
         }
         if self.starting.contains_key(session) {
@@ -4746,7 +4749,10 @@ else:
         let opened = world.hub.open(1, &id, &json!({})).unwrap();
         assert_eq!(opened["session"]["state"], "running");
         assert_eq!(opened["session"]["folder_name"], "app");
-        assert_eq!(opened["session"]["bot"], json!({"job":"W1","pull_request":null}));
+        assert_eq!(
+            opened["session"]["bot"],
+            json!({"job":"W1","pull_request":null})
+        );
         assert_eq!(opened["items"].as_array().unwrap().len(), 1);
 
         for (method, more) in [

@@ -13,7 +13,7 @@ use crate::{hub, service, store};
 #[command(
     name = "pi-remote",
     version,
-    about = "Operate this Mac's pi-rs sessions from your phone"
+    about = "Operate this computer's pi-rs sessions from your phone"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -27,15 +27,15 @@ enum RemoteCommand {
         /// Tachyon tenant; the active profile's by default.
         #[arg(long)]
         tenant: Option<String>,
-        /// Name shown on the phone; this Mac's name by default.
+        /// Name shown on the phone; this computer's name by default.
         #[arg(long)]
         name: Option<String>,
     },
     /// Show the connection and the paired phones.
     Status,
-    /// Start the paired Mac's background process or upgrade it when idle.
+    /// Start the paired computer's background process or upgrade it when idle.
     Start,
-    /// Ask this Mac's ChatGPT account once using text from stdin, without tools.
+    /// Ask this computer's ChatGPT account once using text from stdin, without tools.
     Ask {
         /// Print models available to the signed-in ChatGPT plan and exit.
         #[arg(long, conflicts_with_all = ["model", "report_tenant"])]
@@ -47,12 +47,12 @@ enum RemoteCommand {
         #[arg(long)]
         report_tenant: Option<String>,
     },
-    /// Inspect this Mac's recent Coding Jobs and control status sharing.
+    /// Inspect this computer's recent Coding Jobs and control status sharing.
     Jobs {
         #[command(subcommand)]
         command: Option<JobsCommand>,
     },
-    /// Stop a phone from using this Mac.
+    /// Stop a phone from using this computer.
     Remove {
         /// Phone id from `pi-remote status`.
         phone: String,
@@ -65,7 +65,7 @@ enum RemoteCommand {
 enum JobsCommand {
     /// Share future phone and Garden run timestamps and states with your Tachyon account.
     On,
-    /// Stop sharing and forget this Mac's local receipts and queued updates.
+    /// Stop sharing and forget this computer's local receipts and queued updates.
     Off,
     /// Track a Garden VM run. Garden writes a single final state through a pipe.
     TrackVm {
@@ -245,7 +245,7 @@ async fn remove(phone: &str) -> Result<()> {
     host.clients.retain(|client| client.id != phone);
     store::save(&directory, &host)?;
     let reloading = tokio::task::block_in_place(|| exchange(&json!({"type":"reload"})));
-    println!("Removed. This phone can no longer use this Mac.");
+    println!("Removed. This phone can no longer use this computer.");
     if let Err(error) = reloading {
         eprintln!("Warning: restart pi to end an open connection: {error}");
     }
@@ -278,7 +278,7 @@ fn start() -> Result<()> {
         .ok_or_else(|| Error::Config("the remote background process did not answer".into()))?;
     if status["version"] != env!("CARGO_PKG_VERSION") {
         return Err(Error::Config(
-            "a different version is running; try again when the Mac is idle".into(),
+            "a different version is running; try again when the computer is idle".into(),
         ));
     }
     println!("pi-remote {} is running", env!("CARGO_PKG_VERSION"));
@@ -346,12 +346,14 @@ fn pair(tenant: Option<String>, name: Option<String>) -> Result<()> {
                 println!(
                     "1. Open Tachyon AI on your iPhone, signed in to the same account and tenant."
                 );
-                println!("2. Open Mac, tap “Mac を追加”, and scan this code.\n");
+                println!(
+                    "2. Open Workspace, tap “コンピュータを追加” (“Mac を追加” in older apps), and scan this code.\n"
+                );
                 println!("The code works once, for 5 minutes. Ctrl-C cancels.");
             }
             Some("confirm") => {
                 println!(
-                    "\n{} wants to use this Mac. Its screen must show:\n\n    {}\n",
+                    "\n{} wants to use this computer. Its screen must show:\n\n    {}\n",
                     value["label"].as_str().unwrap_or("A phone"),
                     value["code"].as_str().unwrap_or_default()
                 );
@@ -427,15 +429,20 @@ fn code(link: &str) -> Result<String> {
 }
 
 fn computer_name() -> String {
-    std::process::Command::new("scutil")
-        .args(["--get", "ComputerName"])
+    let (program, args): (_, &[&str]) = if cfg!(target_os = "macos") {
+        ("scutil", &["--get", "ComputerName"])
+    } else {
+        ("uname", &["-n"])
+    };
+    std::process::Command::new(program)
+        .args(args)
         .output()
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .map(|name| name.trim().chars().take(60).collect::<String>())
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "Mac".into())
+        .unwrap_or_else(|| "Computer".into())
 }
 
 #[cfg(test)]

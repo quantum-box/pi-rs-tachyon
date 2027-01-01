@@ -1,7 +1,7 @@
 # pi-rs-tachyon
 
 `pi-remote` is a [pi-rs](https://github.com/quantum-box/pi-rs) extension. With
-the Tachyon AI app for iPhone or Android, read this Mac's sessions, send messages, approve
+the Tachyon AI app for iPhone or Android, read this computer's sessions, send messages, approve
 tools, see changes, choose the model and stop a turn.
 Upstream Pi has no counterpart. macOS and Linux only.
 
@@ -18,6 +18,9 @@ Upstream Pi has no counterpart. macOS and Linux only.
 3. Run `pi-remote pair` and scan the code with the app, signed in to the same
    account and tenant. Compare the six digits and answer `y`. `--tenant` selects
    a tenant other than the CLI's active one.
+
+   On Linux, such as your own server, the steps are the same. The phone shows
+   the host name; `--name` chooses another one.
 
 From then on, just use `pi`. A small background process connects while at least
 one phone is paired. The conversation, commands and files are sealed between
@@ -98,6 +101,8 @@ or full auto. Explicit Confirm settings survive the update. Older versions
 had no saved setting for automatic execution, so those sessions start in AI
 review too. Previously opened permission requests still need an answer.
 
+On Linux there is no on-device reviewer, so AI review asks you every time.
+
 AI review can be wrong. It does not isolate a project: builds and tests can
 execute project code and use the network. Use Confirm for unfamiliar projects.
 A terminal-only turn is unchanged. Slash commands run only on the Mac.
@@ -162,7 +167,9 @@ pending queue. It does not delete entries already received by Tachyon.
   first if they should not reach this Mac any more.
 
 The phone continues a session that no terminal has open, and starts new ones in
-folders where you have used pi-rs. The Mac must be awake. While the phone's turn
+folders where you have used pi-rs. The Mac must be awake. On a server that no
+one opens `pi` on, run `pi-remote start` after each restart; it fails while no
+phone is paired. While the phone's turn
 runs in such a session, the terminal cannot open it.
 
 See [the protocol](PROTOCOL.md).
