@@ -28,6 +28,8 @@ mod hub;
 #[cfg(unix)]
 mod jobs;
 #[cfg(unix)]
+mod mcp_app;
+#[cfg(unix)]
 mod models;
 mod notices;
 #[cfg(unix)]

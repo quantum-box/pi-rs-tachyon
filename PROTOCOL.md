@@ -163,6 +163,7 @@ person to check.
 | `session.delete` | `{"session"}` | `{}`; `busy` while a turn runs or a terminal has it open |
 | `approval.answer` | `{"session","approval","decision":"allow_once"\|"allow_session"\|"deny","verified":bool}` | `{}`; `not_found` when it was already answered |
 | `session.diff` | `{"session"}` | `{"diff":"<unified diff>","truncated":bool}` of the working folder |
+| `session.app` | `{"session","item","action":"open"}`, or `"call","tool_name","arguments"?,"confirmed"?`, or `"read","uri"` | see MCP Apps |
 | `workspace.models` | `{}` | `{"signed_in":bool,"models":[{"provider","id","name"}]}` from Garden |
 | `workspace.start` | `{"verified":true,"mode","text","prompt","model"?}` | `{"run":"<32 lowercase hex>"}` |
 | `workspace.list` | `{}` | `{"runs":[Summary]}` for the requesting phone |
@@ -255,7 +256,8 @@ looks every 30 seconds while a phone is connected.
 - `user`: `text`
 - `assistant`: `text` (Markdown), `done`
 - `tool`: `name`, `title` (one line), `status` (`running`, `done`, `failed`,
-  `denied`), `output` (text, may be cut), `diff` (unified diff or null)
+  `denied`), `output` (text, may be cut), `diff` (unified diff or null), and
+  `app` (`{"server"}`) when the result has a page
 - `notice`: `text`, `level` (`info`, `error`)
 
 `Approval` is `{"id","tool","title","detail","diff":text|null,"folder","complete":bool,"can_allow_session":bool,"expires_at":ms}`.
@@ -268,6 +270,28 @@ inside. `allow_session` covers later changes of that kind and nothing else.
 A message that starts with a `/` command is refused with `invalid`: an
 extension's command runs its own code, which no approval covers. Paths and
 `/skill:` are ordinary messages.
+
+## MCP Apps
+
+An MCP server can offer a page for the result of a tool
+([MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview)). pi names
+it, and the `tool` item then has `app`. The phone names the item; the server and
+the page come from the Mac. `session.app` answers by `status`:
+
+- `page`, to `open`: `html`, `csp` (`connect_domains`, `resource_domains`,
+  `frame_domains`, `base_uri_domains`), `prefers_border`, and the `arguments`
+  and `tool_result` that the page is given.
+- `result`: `result` is the server's own answer, at most 512 KiB.
+- `confirmation_required`: the server did not say that the tool only reads.
+  The phone asks the person and sends the call again with `confirmed: true`
+  and a new `id`.
+
+The phone shows the page without access to the app, its storage or the network
+beyond `csp`. The Mac keeps the newest 32 pages of a session, and runs
+`pi mcp app <server>` in the session's folder, so the folder's MCP settings of
+that moment and its trust decide. It refuses tools that the server keeps from
+pages. Only pi conversations have pages: Claude Code does not name them. Work of
+a Bot is refused like every other change. A call is run once for its `id`.
 
 ## Workspace VM
 

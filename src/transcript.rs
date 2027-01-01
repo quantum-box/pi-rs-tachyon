@@ -10,12 +10,15 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::claude::Step;
+use crate::mcp_app::App;
 
 /// Keep enough sent events for a phone to continue after a lost connection.
 const LOG_BYTES: usize = 4 * 1024 * 1024;
 const ITEM_COUNT: usize = 400;
 const ITEMS_BYTES: usize = 4 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 16 * 1024;
+/// Pages of tool results that stay open to a phone, newest first to stay.
+const APP_COUNT: usize = 32;
 const TEXT_LIMIT: usize = 256 * 1024;
 pub(crate) const DENIED: &str = "The user did not allow this tool call.";
 
@@ -25,7 +28,9 @@ pub(crate) struct Transcript {
     items: VecDeque<Value>,
     log: VecDeque<(u64, Value, usize)>,
     log_bytes: usize,
-    operations: HashMap<Uuid, String>,
+    operations: HashMap<Uuid, (String, Value)>,
+    /// By the item that shows them.
+    apps: VecDeque<(String, App)>,
     last_record: u64,
     streaming: Option<String>,
     /// Text of the streaming reply that no phone has received yet.
@@ -51,6 +56,7 @@ impl Transcript {
             log: VecDeque::new(),
             log_bytes: 0,
             operations: HashMap::new(),
+            apps: VecDeque::new(),
             last_record: 0,
             streaming: None,
             unsent: String::new(),
@@ -365,15 +371,13 @@ impl Transcript {
 
     fn planned(&mut self, invocation: &Invocation) {
         let id = format!("t-{}", invocation.operation_id);
-        if self
-            .operations
-            .insert(invocation.operation_id, id.clone())
-            .is_some()
-        {
+        if self.operations.contains_key(&invocation.operation_id) {
             return;
         }
-        let args = serde_json::from_str(&invocation.call.arguments).unwrap_or(Value::Null);
+        let args: Value = serde_json::from_str(&invocation.call.arguments).unwrap_or(Value::Null);
         let call = describe(&invocation.call.name, &args, |_| None);
+        self.operations
+            .insert(invocation.operation_id, (id.clone(), args));
         self.put(json!({
             "id":id,"kind":"tool","name":invocation.call.name,"title":call.title,
             "status":"running","output":"",
@@ -382,7 +386,7 @@ impl Transcript {
     }
 
     fn finished(&mut self, operation: Uuid, outcome: &Outcome) {
-        let Some(id) = self.operations.remove(&operation) else {
+        let Some((id, arguments)) = self.operations.remove(&operation) else {
             return;
         };
         let Some(mut item) = self
@@ -403,7 +407,21 @@ impl Transcript {
             "done"
         });
         item["output"] = json!(cut(&text, OUTPUT_LIMIT));
+        if let Some(app) = App::of(outcome, &arguments) {
+            item["app"] = json!({"server":app.server});
+            self.apps.push_back((id, app));
+            if self.apps.len() > APP_COUNT {
+                self.apps.pop_front();
+            }
+        }
         self.put(item);
+    }
+
+    pub fn app(&self, item: &str) -> Option<&App> {
+        self.apps
+            .iter()
+            .find(|(id, _)| id == item)
+            .map(|(_, app)| app)
     }
 
     /// Tools that a stopped run never finished.
@@ -655,6 +673,24 @@ mod tests {
             }
         }
         assert_eq!(replayed, items);
+    }
+
+    #[test]
+    fn a_result_with_a_page_says_so_and_keeps_it() {
+        let operation = Uuid::new_v4();
+        let mut transcript = Transcript::new();
+        transcript.apply(&record(1, json!({
+            "type":"assistant","content":"","usage":null,
+            "invocations":[{"operation_id":operation,"call":{"id":"c","name":"mcp__stock__show","arguments":"{\"n\":1}"}}]
+        })));
+        transcript.apply(&record(2, json!({
+            "type":"tool_finished","operation_id":operation,"outcome":crate::mcp_app::tests::outcome()
+        })));
+        let item = transcript.snapshot().pop().unwrap();
+        assert_eq!(item["app"], json!({"server":"stock"}));
+        assert_eq!(item["status"], "done");
+        assert!(transcript.app(item["id"].as_str().unwrap()).is_some());
+        assert!(transcript.app("t-other").is_none());
     }
 
     #[test]

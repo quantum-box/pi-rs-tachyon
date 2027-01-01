@@ -439,6 +439,7 @@ pub(crate) fn spawn(
     let mut command = tokio::process::Command::new(pi);
     command
         .env(crate::hooks::CHILD_ENV, "1")
+        .env(crate::mcp_app::SHOWN_ENV, "1")
         .args(["--mode", "rpc", "--acp-permissions", "--workspace"])
         .arg(folder);
     let selection = match start {
