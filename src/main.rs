@@ -16,6 +16,8 @@ mod cipher;
 #[cfg(unix)]
 mod classifier;
 #[cfg(unix)]
+mod claude;
+#[cfg(unix)]
 mod cli;
 #[cfg(unix)]
 mod gate;

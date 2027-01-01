@@ -96,7 +96,7 @@ impl Gate {
 
     /// Whether something the phone said may still run. It is kept in every
     /// mode, so a change to confirming covers what is already under way.
-    fn spoken(&self) -> bool {
+    pub fn spoken(&self) -> bool {
         !matches!(self.file.try_exists(), Ok(false))
     }
 
