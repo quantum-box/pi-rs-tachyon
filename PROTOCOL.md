@@ -218,7 +218,7 @@ whole. `folder_name` is the repository's name. `hello` does not offer its
 folder for a new session.
 
 `agent` is `"claude-code"` for a conversation of Claude Code, `"codex"` for one
-of Codex and missing for one of pi-rs. Every method works alike. Its models have
+of Codex, `"antigravity"` for one of Antigravity and missing for one of pi-rs. Every method works alike. Its models have
 the same word as provider: `models.forFolder` offers them beside the others
 while that agent is signed in, and `models.list` of such a session offers only
 them. Changing between agents within a session is refused with `invalid`.
@@ -388,6 +388,16 @@ only after the person saw what it does.
   and a person as the reviewer. It refuses to work if Codex reports other
   settings. Command rules that the owner saved in Codex still apply. Codex signs
   in by itself; this process handles no credential.
+- For a conversation of Antigravity it runs the installed `agy acp`, which
+  speaks the Agent Client Protocol over standard input and output. Each
+  conversation gets the additional folder `remote/antigravity-gate`, whose
+  `PreToolUse` hook runs `pi-remote antigravity-hook`. That hands the call to
+  this process through a Unix socket in a private temporary directory, named by
+  `PI_REMOTE_GATE`, and waits for the decision. A yes is `auto_approve`, so
+  Antigravity's own deny rules still apply; any failure is a no. Without the
+  variable, in a terminal, the hook decides nothing. A tool that runs before any
+  hook reported ends the process. Antigravity signs in by itself; this process
+  handles no credential.
 - `remote/asks/` contains a per-session `.confirm` policy (empty for manual,
   `ai` for AI review, `auto` for full auto). Unknown contents fail to manual.
   The default is AI review when the file does not exist. The hub writes

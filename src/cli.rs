@@ -59,6 +59,9 @@ enum RemoteCommand {
     },
     #[command(hide = true)]
     Serve,
+    /// What Antigravity runs before it uses a tool.
+    #[command(hide = true)]
+    AntigravityHook,
 }
 
 #[derive(clap::Subcommand)]
@@ -84,6 +87,7 @@ pub(crate) fn run() -> Result<()> {
     };
     match Cli::parse().command {
         RemoteCommand::Serve => runtime()?.block_on(hub::serve(store::directory())),
+        RemoteCommand::AntigravityHook => crate::antigravity::hook(),
         RemoteCommand::Pair { tenant, name } => pair(tenant, name),
         RemoteCommand::Status => status(),
         RemoteCommand::Start => start(),
