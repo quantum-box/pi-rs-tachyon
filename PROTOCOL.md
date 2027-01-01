@@ -145,12 +145,12 @@ person to check.
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name"}],"model_selection":true,"workspace_vm":bool}` |
+| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name"}],"model_selection":true,"mode_selection":true,"workspace_vm":bool}` |
 | `sessions.list` | `{}` | `{"sessions":[Session]}`, newest first, at most 100 |
 | `session.open` | `{"session","epoch"?,"after"?}` | see below |
 | `session.close` | `{"session"}` | `{}` |
-| `session.create` | `{"folder","text","aiReview":true}` | `{"session":"<session id>"}`; `folder` is a `path` from `hello` |
-| `session.createWithModel` | `{"folder","text","provider","id","aiReview":true}` | As above, after the child confirms the model |
+| `session.create` | `{"folder","text","aiReview":true,"mode"?,"verified"?}` | `{"session":"<session id>"}`; `folder` is a `path` from `hello` |
+| `session.createWithModel` | `{"folder","text","provider","id","aiReview":true,"mode"?,"verified"?}` | As above, after the child confirms the model |
 | `session.prompt` | `{"session","text","aiReview":true}` | `{"queued":bool}`; while a turn runs the text steers it |
 | `session.promptWithModel` | `{"session","text","provider","id","aiReview":true}` | As above, requiring the current model to match |
 | `session.abort` | `{"session"}` | `{}` |
@@ -171,6 +171,11 @@ The optional `model_selection` flag enables `models.forFolder` and the two
 The selected model is a (provider, id) pair. The request id is outside
 `params`. A Mac without the flag can still change ordinary models through
 `models.list` and `session.model`.
+
+The optional `mode_selection` flag allows `mode` (`ai`, `auto` or `confirm`)
+in both ways to create. The Mac applies it before the first message. `auto`
+needs `verified: true`. Without `mode` the session starts in AI review. A Mac
+without the flag ignores `mode`, so the phone must not offer the choice there.
 
 `signed_in` describes ChatGPT plan access only. It is null if the separate
 lookup failed. Only models from the checked `openai-chatgpt` account appear

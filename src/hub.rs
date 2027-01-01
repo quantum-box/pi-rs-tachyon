@@ -120,6 +120,8 @@ struct FirstMessage {
     id: Value,
     text: String,
     model: Option<Choice>,
+    /// Who decides about its tools, when the phone chose that for a new session.
+    mode: Option<Mode>,
 }
 
 struct Pairing {
@@ -1495,7 +1497,7 @@ impl Hub {
                     Ok(json!({
                         "protocol":1,"instance":instance,"label":label,"aiReview":true,
                         "version":env!("CARGO_PKG_VERSION"),"folders":folders,
-                        "model_selection":true,
+                        "model_selection":true,"mode_selection":true,
                         "workspace_vm":garden.is_some_and(|garden|garden.available())
                     }))
                 })
@@ -1838,6 +1840,14 @@ impl Hub {
                 "commands that start with / run on the Mac only".into(),
             )));
         }
+        let mode = match params["mode"].as_str() {
+            // Review is the default, so it needs no verification here.
+            None if params["mode"].is_null() => None,
+            Some("ai") => Some(Mode::Ai),
+            Some("confirm") => Some(Mode::Confirm),
+            Some("auto") if params["verified"] == true => Some(Mode::Auto),
+            _ => return Some(Err(("invalid", "this mode cannot be chosen".into()))),
+        };
         // Only folders this Mac already uses with pi-rs.
         let folder = match self.known_folder(params) {
             Ok(folder) => folder,
@@ -1873,6 +1883,7 @@ impl Hub {
             id: id.clone(),
             text: text.to_owned(),
             model,
+            mode,
         };
         self.starting.insert(session, first);
         self.sessions_changed();
@@ -2036,6 +2047,7 @@ impl Hub {
                     id: id.clone(),
                     text: text.to_owned(),
                     model: Some(model),
+                    mode: None,
                 },
             );
             self.ask_child(session, None, json!({"type":"get_state"}));
@@ -2458,8 +2470,12 @@ impl Hub {
                 let ready = match value["data"]["sessionFile"].as_str() {
                     Some(path) => {
                         live.path = path.into();
-                        Gate::new(&self.directory, &live.path)
-                            .phone_speaks(None)
+                        let gate = Gate::new(&self.directory, &live.path);
+                        gate.phone_speaks(None)
+                            .and_then(|()| match first.mode {
+                                None => Ok(()),
+                                Some(mode) => gate.set_mode(mode),
+                            })
                             .map_err(|error| error.to_string())
                     }
                     None => Err("pi-rs did not start a session".into()),
@@ -4141,6 +4157,7 @@ else:
                 id: json!("start"),
                 text: "run cargo test".into(),
                 model: None,
+                mode: None,
             },
         );
         world.hub.child_answered(
@@ -4156,6 +4173,62 @@ else:
         assert_eq!(intent, "run cargo test");
         live.settle();
         assert!(live.review.finish(token).is_none());
+    }
+
+    #[test]
+    fn a_new_session_has_the_chosen_mode_before_its_first_prompt() {
+        for mode in [Mode::Ai, Mode::Auto, Mode::Confirm] {
+            let owner = phone();
+            let mut world = World::new(&[&owner]);
+            let path = world.session_file();
+            let mut live = Live::load(&path).unwrap();
+            let id = live.id.clone();
+            let (child, mut rx) = mpsc::unbounded_channel();
+            live.driver = Driver::Child(child);
+            live.path.clear();
+            world.hub.sessions.insert(id.clone(), live);
+            world.hub.starting.insert(
+                id.clone(),
+                FirstMessage {
+                    phone: owner.key.clone(),
+                    id: json!("start"),
+                    text: "hi".into(),
+                    model: None,
+                    mode: Some(mode),
+                },
+            );
+            assert!(rx.try_recv().is_err());
+            world.hub.child_answered(
+                &id,
+                &json!({"id":"get_state:1","data":{"sessionFile":path}}),
+            );
+            assert_eq!(rx.try_recv().unwrap()["message"], "hi");
+            assert_eq!(Gate::new(&world.hub.directory, &path).mode(), mode);
+        }
+    }
+
+    #[test]
+    fn a_new_session_runs_unasked_only_for_a_verified_owner() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        for (id, method, mode, verified) in [
+            ("a", "session.create", "auto", false),
+            ("b", "session.create", "other", true),
+            ("c", "session.createWithModel", "auto", false),
+        ] {
+            world.hub.request(
+                1,
+                &owner.key,
+                &json!({"id":id,"method":method,"params":{
+                    "folder":"/","text":"hi","aiReview":true,"mode":mode,"verified":verified,
+                    "provider":"ollama","id":"alpha"
+                }}),
+            );
+            let answer = world.answers(&owner, id).unwrap();
+            assert_eq!(answer["error"]["message"], "this mode cannot be chosen");
+        }
+        assert!(world.hub.sessions.is_empty());
     }
 
     #[test]

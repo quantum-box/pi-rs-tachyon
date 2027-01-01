@@ -67,7 +67,8 @@ receives the same random reference, environment, state and timestamps.
 
 ## Modes
 
-Update the Mac and the phone together. Choose a mode in the session's input bar:
+Update the Mac and the phone together. Choose a mode in the session's input bar,
+also before the first message of a new conversation:
 
 - **AI review (AI確認)** is the default. On Apple silicon with macOS 26 or
   later, build with an SDK that includes Foundation Models and enable Apple
