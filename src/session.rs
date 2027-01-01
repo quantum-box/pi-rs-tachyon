@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use crate::approval;
 use crate::bot::Bot;
 use crate::models::Choice;
+use crate::repository;
 use crate::transcript::{Call, Transcript, describe};
 
 /// Who advances the session. Never two at once.
@@ -325,9 +326,16 @@ pub(crate) fn summary(
         "folder":folder,"folder_name":folder_name(folder),
         "updated_at":updated,"state":state,"in_terminal":in_terminal
     });
+    // Left out when it cannot be told, which is not the same as having none.
+    if let Some(repository) = repository::of(folder) {
+        summary["repository"] = json!(repository);
+    }
     if let Some(bot) = bot {
         if let Some(repository) = &bot.repository {
             summary["folder_name"] = json!(repository);
+        }
+        if let Some(repository) = &bot.full_name {
+            summary["repository"] = json!(repository);
         }
         summary["bot"] = json!({"job":bot.job,"pull_request":bot.pull_request});
     }

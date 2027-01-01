@@ -29,6 +29,8 @@ pub(crate) struct Bot {
     pub work: PathBuf,
     /// The repository's name without its owner.
     pub repository: Option<String>,
+    /// The same with its owner.
+    pub full_name: Option<String>,
     pub pull_request: Option<String>,
     pub running: bool,
 }
@@ -112,6 +114,7 @@ impl Bot {
                 .and_then(|name| name.rsplit('/').next())
                 .filter(|name| !name.is_empty())
                 .map(str::to_owned),
+            full_name: state.repository.filter(|name| name.contains('/')),
             pull_request: state
                 .pr_url
                 .filter(|url| url.starts_with("https://github.com/")),
@@ -160,6 +163,7 @@ pub(crate) mod tests {
         assert_eq!(files(root), vec![path.clone()]);
         let bot = Bot::of(root, &path).unwrap();
         assert_eq!(bot.repository.as_deref(), Some("app"));
+        assert_eq!(bot.full_name.as_deref(), Some("acme/app"));
         assert_eq!(bot.job, "W1");
         assert!(bot.work.ends_with("W1/work"));
         assert!(!bot.running && bot.pull_request.is_none());
