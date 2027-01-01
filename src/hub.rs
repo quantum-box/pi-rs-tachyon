@@ -1420,6 +1420,8 @@ impl Hub {
                 | "session.abort"
                 | "session.model"
                 | "session.mode"
+                | "session.archive"
+                | "session.delete"
                 | "approval.answer"
         ) {
             let replies = self.replies.entry(phone.to_owned()).or_default();
@@ -1536,11 +1538,14 @@ impl Hub {
                         "protocol":1,"instance":instance,"label":label,"aiReview":true,
                         "version":env!("CARGO_PKG_VERSION"),"folders":folders,
                         "model_selection":true,"mode_selection":true,
+                        "session_archive":true,
                         "workspace_vm":garden.is_some_and(|garden|garden.available())
                     }))
                 })
             }
             "sessions.list" => {
+                let archived = params["archived"] == true;
+                let directory = self.directory.clone();
                 let catalog = self.catalog.clone();
                 let live: HashMap<String, Value> = self
                     .sessions
@@ -1548,6 +1553,8 @@ impl Hub {
                     .map(|(id, live)| (id.clone(), live.summary()))
                     .collect();
                 self.beside(phone, id, move || {
+                    // Showing too much beats hiding sessions behind an error.
+                    let archive = store::Archive::load(&directory).unwrap_or_default();
                     let mut listed = live;
                     for known in sessions(&catalog) {
                         if listed.contains_key(&known.id) {
@@ -1568,7 +1575,10 @@ impl Hub {
                         );
                         listed.insert(known.id, summary);
                     }
-                    let mut listed: Vec<Value> = listed.into_values().collect();
+                    let mut listed: Vec<Value> = listed
+                        .into_values()
+                        .filter(|session| archive.holds(session) == archived)
+                        .collect();
                     listed.sort_by_key(|session| std::cmp::Reverse(session["updated_at"].as_u64()));
                     listed.truncate(100);
                     Ok(json!({"sessions":listed}))
@@ -1630,6 +1640,9 @@ impl Hub {
                 None
             }
             "session.mode" => Some(self.select_mode(&session, params)),
+            "session.archive" | "session.delete" => {
+                self.put_away(phone, id, method, &session, params)
+            }
             "approval.answer" => Some(self.decide(phone, &session, params)),
             "session.diff" => {
                 let folder = match self.live(&session) {
@@ -2026,6 +2039,99 @@ impl Hub {
                 }
             }
         }
+    }
+
+    /// Archive a session, take it back, or delete it. Only the conversation is
+    /// touched, never the folder it worked in.
+    fn put_away(
+        &mut self,
+        phone: &str,
+        id: &Value,
+        method: &str,
+        session: &str,
+        params: &Value,
+    ) -> Option<Answer> {
+        let delete = method == "session.delete";
+        let Some(archived) = params["archived"].as_bool().or(delete.then_some(true)) else {
+            return Some(Err(("invalid", "say whether to archive it".into())));
+        };
+        let starting = self.starting.contains_key(session);
+        let live = match self.live(session) {
+            Ok(live) => live,
+            Err(error) => return Some(Err(error)),
+        };
+        if delete && live.bot.is_some() {
+            return Some(Err((
+                "invalid",
+                "the worker for Bots keeps this conversation; archive it instead".into(),
+            )));
+        }
+        if archived {
+            if starting || live.busy() || live.state() != "idle" {
+                return Some(Err(("busy", "this session is still working".into())));
+            }
+            if delete && matches!(live.driver, Driver::Terminal(_)) {
+                return Some(Err(("busy", "a terminal has this session open".into())));
+            }
+            // An idle child may still write the file while it ends.
+            if matches!(live.driver, Driver::Child(_)) {
+                live.driver = Driver::Closing;
+            }
+            if self.must_wait(session) {
+                self.later
+                    .entry(session.to_owned())
+                    .or_default()
+                    .push(Later {
+                        phone: phone.to_owned(),
+                        id: id.clone(),
+                        method: method.to_owned(),
+                        params: params.clone(),
+                    });
+                return None;
+            }
+        }
+        let answer = if delete {
+            self.delete(session)
+        } else {
+            self.archive(session, archived)
+        };
+        if answer.is_ok() {
+            self.sessions_changed();
+        }
+        Some(answer)
+    }
+
+    fn archive(&mut self, session: &str, archived: bool) -> Answer {
+        let updated = archived
+            .then(|| self.live(session).map(|live| live.summary()))
+            .transpose()?
+            .and_then(|summary| summary["updated_at"].as_u64());
+        let directory = &self.directory;
+        store::Archive::load(directory)
+            .and_then(|mut archive| archive.set(directory, session, updated))
+            .map_err(|error| ("failed", error.to_string()))?;
+        Ok(json!({}))
+    }
+
+    fn delete(&mut self, session: &str) -> Answer {
+        let path = self.live(session)?.path.clone();
+        // pi-rs locks the file it works on, also in a terminal that does not
+        // run this extension. Hold the lock until the file is gone.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| ("failed", error.to_string()))?;
+        if file.try_lock().is_err() {
+            return Err(("busy", "pi has this session open".into()));
+        }
+        let gate = Gate::new(&self.directory, &path);
+        std::fs::remove_file(&path).map_err(|error| ("failed", error.to_string()))?;
+        gate.forget();
+        self.sessions.remove(session);
+        // A leftover entry names nothing any more.
+        let _ = self.archive(session, false);
+        Ok(json!({}))
     }
 
     /// Make sure something can advance the session.
@@ -4851,5 +4957,155 @@ else:
         assert_eq!(beside(Some(&program)), PathBuf::from("pi"));
         std::fs::write(folder.path().join("pi"), "").unwrap();
         assert_eq!(beside(Some(&program)), folder.path().join("pi"));
+    }
+
+    fn change(
+        world: &mut World,
+        phone: &TestPhone,
+        request: &str,
+        method: &str,
+        mut params: Value,
+        session: &str,
+    ) -> Value {
+        params["session"] = json!(session);
+        world.hub.request(
+            1,
+            &phone.key,
+            &json!({"id":request,"method":method,"params":params}),
+        );
+        world.answers(phone, request).unwrap_or_default()
+    }
+
+    /// A stored session that nothing has open.
+    fn stored(world: &mut World) -> (String, PathBuf) {
+        let path = world.session_file();
+        let live = Live::load(&path).unwrap();
+        let id = live.id.clone();
+        world.hub.sessions.insert(id.clone(), live);
+        (id, path)
+    }
+
+    #[test]
+    fn an_archived_session_comes_back_by_hand_or_once_it_was_continued() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        let (id, path) = stored(&mut world);
+        let held = |world: &World| {
+            store::Archive::load(&world.hub.directory)
+                .unwrap()
+                .holds(&world.hub.sessions[&id].summary())
+        };
+        let archive = |world: &mut World, request: &str, archived: Value| {
+            change(
+                world,
+                &owner,
+                request,
+                "session.archive",
+                json!({"archived":archived}),
+                &id,
+            )
+        };
+        assert_eq!(
+            archive(&mut world, "0", Value::Null)["error"]["code"],
+            "invalid"
+        );
+        assert_eq!(archive(&mut world, "1", json!(true))["result"], json!({}));
+        assert!(held(&world));
+        assert!(path.exists());
+        assert_eq!(archive(&mut world, "2", json!(false))["result"], json!({}));
+        assert!(!held(&world));
+        archive(&mut world, "3", json!(true));
+        world.hub.sessions.get_mut(&id).unwrap().running = true;
+        assert!(!held(&world));
+        assert_eq!(
+            archive(&mut world, "4", json!(true))["error"]["code"],
+            "busy"
+        );
+        world.hub.sessions.get_mut(&id).unwrap().running = false;
+        assert!(held(&world));
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        assert!(!held(&world));
+    }
+
+    #[test]
+    fn deleting_removes_the_conversation_and_nothing_of_its_folder() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        let (id, path) = stored(&mut world);
+        let work = path.with_file_name("main.rs");
+        std::fs::write(&work, "fn main() {}").unwrap();
+        let gate = Gate::new(&world.hub.directory, &path);
+        gate.set_mode(Mode::Auto).unwrap();
+        change(
+            &mut world,
+            &owner,
+            "a",
+            "session.archive",
+            json!({"archived":true}),
+            &id,
+        );
+
+        // A pi without this extension works on it.
+        let other = pi_rs_core::Session::open_existing(&path).unwrap();
+        let answer = change(&mut world, &owner, "1", "session.delete", json!({}), &id);
+        assert_eq!(answer["error"]["code"], "busy");
+        drop(other);
+        world.hub.sessions.get_mut(&id).unwrap().driver = Driver::Terminal(1);
+        let answer = change(&mut world, &owner, "2", "session.delete", json!({}), &id);
+        assert_eq!(answer["error"]["code"], "busy");
+        assert!(path.exists());
+
+        world.hub.sessions.get_mut(&id).unwrap().driver = Driver::None;
+        let answer = change(&mut world, &owner, "3", "session.delete", json!({}), &id);
+        assert_eq!(answer["result"], json!({}));
+        assert!(!path.exists());
+        assert!(work.exists());
+        assert!(!world.hub.sessions.contains_key(&id));
+        assert_eq!(gate.mode(), Mode::Ai);
+        let kept = std::fs::read_to_string(world.hub.directory.join("archive.json")).unwrap();
+        assert_eq!(kept, "{}");
+    }
+
+    #[test]
+    fn a_session_is_deleted_only_after_its_idle_child_ended() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        let (id, _child) = world.child_session();
+        let path = world.hub.sessions[&id].path.clone();
+        change(&mut world, &owner, "1", "session.delete", json!({}), &id);
+        assert_eq!(world.answers(&owner, "1"), None);
+        assert!(path.exists());
+        world.hub.child(&id, None);
+        assert_eq!(world.answers(&owner, "1").unwrap()["result"], json!({}));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_work_of_a_bot_can_be_archived_but_not_deleted() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        let (id, path) = stored(&mut world);
+        world.hub.sessions.get_mut(&id).unwrap().bot = Some(Bot::default());
+        let answer = change(&mut world, &owner, "1", "session.delete", json!({}), &id);
+        assert_eq!(answer["error"]["code"], "invalid");
+        assert!(path.exists());
+        let answer = change(
+            &mut world,
+            &owner,
+            "2",
+            "session.archive",
+            json!({"archived":true}),
+            &id,
+        );
+        assert_eq!(answer["result"], json!({}));
     }
 }

@@ -105,6 +105,15 @@ impl Gate {
         self.write_mode(mode)
     }
 
+    /// The session is gone, and what was kept for it goes too.
+    pub fn forget(&self) {
+        let mut lock = OsString::from(self.file.as_os_str());
+        lock.push(".lock");
+        for file in [&self.file, &self.confirm, &PathBuf::from(lock)] {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
     fn write_mode(&self, mode: Mode) -> Result<()> {
         use std::io::Write;
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;

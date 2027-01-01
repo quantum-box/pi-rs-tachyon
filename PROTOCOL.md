@@ -139,14 +139,15 @@ missing or repeated name.
 
 `hello` tells `instance`, a string that changes when the background process
 restarts. If it changed, the phone must not repeat a mutating action, including
-either form of create or prompt, model changes and answers to approvals.
+either form of create or prompt, model changes, archiving, deleting and
+answers to approvals.
 It reads the session again and asks the
 person to check.
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name"}],"model_selection":true,"mode_selection":true,"workspace_vm":bool}` |
-| `sessions.list` | `{}` | `{"sessions":[Session]}`, newest first, at most 100 |
+| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name"}],"model_selection":true,"mode_selection":true,"session_archive":true,"workspace_vm":bool}` |
+| `sessions.list` | `{"archived"?:bool}` | `{"sessions":[Session]}`, newest first, at most 100; only archived ones with `archived: true`, only the others without |
 | `session.open` | `{"session","epoch"?,"after"?}` | see below |
 | `session.close` | `{"session"}` | `{}` |
 | `session.create` | `{"folder","text","aiReview":true,"mode"?,"verified"?}` | `{"session":"<session id>"}`; `folder` is a `path` from `hello` |
@@ -158,6 +159,8 @@ person to check.
 | `models.forFolder` | `{"folder"}` | As above, without a current model or a saved conversation |
 | `session.model` | `{"session","provider","id"}` | `{}`; `busy` while a turn runs |
 | `session.mode` | `{"session","mode":"ai"\|"auto"\|"confirm","verified":bool}` | `{}`; `ai` and `auto` need `verified: true` |
+| `session.archive` | `{"session","archived":bool}` | `{}`; `busy` while a turn runs |
+| `session.delete` | `{"session"}` | `{}`; `busy` while a turn runs or a terminal has it open |
 | `approval.answer` | `{"session","approval","decision":"allow_once"\|"allow_session"\|"deny","verified":bool}` | `{}`; `not_found` when it was already answered |
 | `session.diff` | `{"session"}` | `{"diff":"<unified diff>","truncated":bool}` of the working folder |
 | `workspace.models` | `{}` | `{"signed_in":bool,"models":[{"provider","id","name"}]}` from Garden |
@@ -177,6 +180,13 @@ in both ways to create. The Mac applies it before the first message. `auto`
 needs `verified: true`. Without `mode` the session starts in AI review. A Mac
 without the flag ignores `mode`, so the phone must not offer the choice there.
 
+The optional `session_archive` flag allows `session.archive`, `session.delete`
+and the `archived` parameter of `sessions.list`. Archiving only changes the
+list. A session that is continued after that, on the phone or the Mac, returns
+to it by itself. Deleting removes the conversation from the Mac for good and
+leaves its folder alone, so the phone asks the person first. Work of a Bot can
+be archived but not deleted. The Mac ends its own idle worker before either.
+
 `signed_in` describes ChatGPT plan access only. It is null if the separate
 lookup failed. Only models from the checked `openai-chatgpt` account appear
 in that group. `other_unavailable: true` indicates a failed general listing.
@@ -191,8 +201,8 @@ provider or model changed. Keep the draft on the phone for the user to retry.
 `bot` is there for work that a Tachyon Bot asked this Mac to do with
 `tachyon worker own`. It is `{"pull_request":"https://github.com/..."|null}`.
 Phones only read such a session: `session.open`, `session.close` and
-`session.diff` work, and everything that would continue, stop or change it is
-refused with `invalid`. Only the worker continues it, in its sandbox. The Mac
+`session.diff` work, as does `session.archive`, and everything that would
+continue, stop, change or delete it is refused with `invalid`. Only the worker continues it, in its sandbox. The Mac
 reads its file once a second while a phone has it open, so replies arrive
 whole. `folder_name` is the repository's name. `hello` does not offer its
 folder for a new session.
