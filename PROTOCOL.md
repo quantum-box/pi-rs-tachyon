@@ -201,8 +201,8 @@ provider or model changed. Keep the draft on the phone for the user to retry.
 `bot` is there for work that a Tachyon Bot asked this Mac to do with
 `tachyon worker own`. It is `{"pull_request":"https://github.com/..."|null}`.
 Phones only read such a session: `session.open`, `session.close` and
-`session.diff` work, as does `session.archive`, and everything that would continue, stop or change it is
-refused with `invalid`. Only the worker continues it, in its sandbox. The Mac
+`session.diff` work, as does `session.archive`, and everything that would
+continue, stop, change or delete it is refused with `invalid`. Only the worker continues it, in its sandbox. The Mac
 reads its file once a second while a phone has it open, so replies arrive
 whole. `folder_name` is the repository's name. `hello` does not offer its
 folder for a new session.
