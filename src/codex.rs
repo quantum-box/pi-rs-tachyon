@@ -1205,8 +1205,10 @@ impl Stored {
             ("response_item", "function_call" | "custom_tool_call") => {
                 if let (Some(id), Some(name)) =
                     (payload["call_id"].as_str(), payload["name"].as_str())
-                    // It only waits for a command that is already shown.
-                    && name != "write_stdin"
+                    // These only wait for a command that is already shown, or
+                    // are the script around calls that have their own items.
+                    && !matches!((kind, name), (_, "write_stdin") | ("custom_tool_call", "exec"))
+                    && !(name == "wait" && payload["arguments"].as_str().is_some_and(|args| args.contains("cell_id")))
                 {
                     self.calls.insert(id.into(), called(name, payload));
                 }
@@ -2053,6 +2055,13 @@ mod tests {
                     json!({"type":"item_completed","item":{"type":"FileChange","id":"f","status":"completed",
                     "changes":{"/work/n":{"type":"add","content":"hello\n"}}}}),
                 ),
+                json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec",
+                    "call_id":"e","input":"text(await tools.exec_command({cmd:\"pwd\"}))"}}),
+                event(
+                    json!({"type":"item_completed","item":{"type":"CommandExecution","id":"exec-1",
+                    "command":["/bin/zsh","-lc","pwd"],"status":"completed","aggregated_output":"/work\n","exit_code":0}}),
+                ),
+                json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"e","output":"/work"}}),
                 message("AgentMessage", "Done"),
             ],
         );
@@ -2061,7 +2070,9 @@ mod tests {
         let transcript = Transcript::from_steps(steps);
         let items = transcript.snapshot();
         let kinds: Vec<_> = items.iter().map(|item| item["kind"].clone()).collect();
-        assert_eq!(kinds, ["user", "tool", "tool", "assistant"]);
+        // The script around a command is not a second call.
+        assert_eq!(kinds, ["user", "tool", "tool", "tool", "assistant"]);
+        assert_eq!(items[3]["title"], "pwd");
         assert_eq!(items[1]["title"], "ls");
         assert_eq!(items[1]["status"], "failed");
         assert_eq!(items[1]["output"], "exit code 2");
