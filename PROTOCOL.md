@@ -12,7 +12,8 @@ a folder or a file name.
 `https://api.n1.tachy.one/v1/ai/remote-hosts`, with the signed-in user's
 `Authorization: Bearer` and `x-operator-id` headers.
 
-- `GET` answers `{"enabled": bool, "hosts": [{"id", "label", "public_key",
+- `GET` answers `{"enabled": bool, "jobs_enabled": bool, "hosts": [{"id", "label", "public_key",
+  "recent_jobs": [job],
   "last_connected_at", "clients": [{"id", "label", "public_key",
   "created_at"}]}]}`. `enabled: false` means the tenant cannot use this yet.
 - `POST` takes one of:
@@ -23,6 +24,7 @@ a folder or a file name.
   - `{"action":"subscribe","host_id","public_key","push_token":text|null,"sandbox":bool}`
     (phone; see Notices)
   - `{"action":"notify","host_id","public_key","notice":"waiting"|"finished","session_ref","except":[client id]}` (Mac)
+  - `{"action":"report_jobs","host_id","public_key","jobs":[job]}` (Mac, opt-in)
   - `{"action":"ticket","host_id","role":"host"|"client"|"pairing","public_key"}`;
     `public_key` is omitted for `pairing`.
 
@@ -30,6 +32,48 @@ a folder or a file name.
 
 Keys are X25519 public keys as 64 lowercase hexadecimal digits. A ticket works
 once, for 60 seconds.
+
+## Coding Jobs
+
+Each report starts with a fresh authenticated GET. The Mac checks `enabled`,
+`jobs_enabled`, the Mac's registered ID and public key, and the IDs and keys
+of locally paired phones. The POST uses the same bearer and tenant. A probe
+with no pending jobs ends after the GET. This optional report is separate
+from the encrypted phone channel. Each batch contains at most 20 jobs with
+exactly these fields.
+
+- `job_ref` is a new random UUID v4 in 32 lowercase hexadecimal digits.
+- `environment` is `mac` or `workspace_vm`.
+- `state` is `running`, `finished`, `failed`, `cancelled` or `interrupted`.
+- `started_at` and `updated_at` are RFC 3339 UTC timestamps.
+
+The reference stays the same across retries and completion. A Mac receipt
+begins when a phone's idle prompt is accepted. The Mac keeps the association
+with its session in memory. After a daemon restart, unfinished jobs are
+marked interrupted.
+
+With a matching registration and `enabled: true`, a missing `jobs_enabled`
+field pauses uploads and retains the queue. POST 400 and 422 also pause
+uploads when a write might have reached an older node. The Mac checks again
+after 60, 120, 240 and then 300 seconds. A GET with `jobs_enabled: false`
+or a POST 403 keeps the local history and opt-in, makes prior entries
+permanently local, and stops recording new jobs. Even completion of a
+previously running job stays local. Only a fresh positive GET resumes
+collection. A missing field cannot override an earlier explicit denial.
+Lost authority, a registration mismatch, unpairing or local opt-out
+invalidates outstanding requests and removes the local journal.
+
+For a confirmed update on `https://api.n1.tachy.one`, the CLI can construct
+`https://platform-ui.txcloud.app/coding-jobs/mac-<job_ref>?tenant=<tenant_id>`.
+The CLI validates both IDs and uses a fixed origin. The link carries no
+credentials and the web app checks account access on every visit.
+
+Garden can launch `pi-remote jobs track-vm --tenant <id>` with a stdin pipe
+while a VM job runs. This helper uses the existing local hub only. Garden
+writes exactly one of `finished\n`, `failed\n`, or `cancelled\n` to the pipe.
+EOF without a result or a 24-hour timeout interrupts the receipt. If sharing
+is disabled or the paired tenant differs, the helper exits immediately.
+Garden can ignore the helper's exit status.
 
 ## Socket
 
@@ -88,30 +132,54 @@ The phone sends `{"id":"<uuid>","method":"...","params":{...}}`. The Mac answers
 connection the phone repeats an unanswered request with the same `id`; the Mac
 runs an `id` once and repeats its answer. It remembers the last 512 ids of each
 phone while the background process lives. Error codes: `invalid`, `not_found`,
-`busy`, `restarted`, `failed`.
+`busy`, `restarted`, `failed`, `chatgpt_login`, `model_unavailable`.
 
 Host ids match `rh_[0-9a-z]{26}`. The phone refuses a QR code with an unknown,
 missing or repeated name.
 
 `hello` tells `instance`, a string that changes when the background process
-restarts. If it changed, the phone must not repeat `session.prompt`,
-`session.create` or `approval.answer`. It reads the session again and asks the
+restarts. If it changed, the phone must not repeat a mutating action, including
+either form of create or prompt, model changes and answers to approvals.
+It reads the session again and asks the
 person to check.
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name"}]}` |
+| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name"}],"model_selection":true,"workspace_vm":bool}` |
 | `sessions.list` | `{}` | `{"sessions":[Session]}`, newest first, at most 100 |
 | `session.open` | `{"session","epoch"?,"after"?}` | see below |
 | `session.close` | `{"session"}` | `{}` |
 | `session.create` | `{"folder","text","aiReview":true}` | `{"session":"<session id>"}`; `folder` is a `path` from `hello` |
+| `session.createWithModel` | `{"folder","text","provider","id","aiReview":true}` | As above, after the child confirms the model |
 | `session.prompt` | `{"session","text","aiReview":true}` | `{"queued":bool}`; while a turn runs the text steers it |
+| `session.promptWithModel` | `{"session","text","provider","id","aiReview":true}` | As above, requiring the current model to match |
 | `session.abort` | `{"session"}` | `{}` |
-| `models.list` | `{"session"}` | `{"models":[{"provider","id","name"}],"current":{"provider","id"}}` |
+| `models.list` | `{"session"}` | `{"models":[{"provider","id","name"}],"current":{"provider","id"},"signed_in":bool}` |
+| `models.forFolder` | `{"folder"}` | As above, without a current model or a saved conversation |
 | `session.model` | `{"session","provider","id"}` | `{}`; `busy` while a turn runs |
 | `session.mode` | `{"session","mode":"ai"\|"auto"\|"confirm","verified":bool}` | `{}`; `ai` and `auto` need `verified: true` |
 | `approval.answer` | `{"session","approval","decision":"allow_once"\|"allow_session"\|"deny","verified":bool}` | `{}`; `not_found` when it was already answered |
 | `session.diff` | `{"session"}` | `{"diff":"<unified diff>","truncated":bool}` of the working folder |
+| `workspace.models` | `{}` | `{"signed_in":bool,"models":[{"provider","id","name"}]}` from Garden |
+| `workspace.start` | `{"verified":true,"mode","text","prompt","model"?}` | `{"run":"<32 lowercase hex>"}` |
+| `workspace.list` | `{}` | `{"runs":[Summary]}` for the requesting phone |
+| `workspace.read` | `{"run"}` | Summary with available result fields |
+| `workspace.cancel` | `{"verified":true,"run"}` | `{}` when cancellation has been requested |
+
+The optional `model_selection` flag enables `models.forFolder` and the two
+`WithModel` actions. Never retry those actions as a plain create or prompt.
+The selected model is a (provider, id) pair. The request id is outside
+`params`. A Mac without the flag can still change ordinary models through
+`models.list` and `session.model`.
+
+`signed_in` describes ChatGPT plan access only. It is null if the separate
+lookup failed. Only models from the checked `openai-chatgpt` account appear
+in that group. `other_unavailable: true` indicates a failed general listing.
+The Mac checks login again before selecting a plan model or sending a turn.
+Browsing a sleeping plan session does not start a worker. The next turn
+resumes with the verified provider and model and checks the worker's state.
+It does not send the prompt if the account is missing or the selected
+provider or model changed. Keep the draft on the phone for the user to retry.
 
 `Session` is `{"id","title","folder","folder_name","updated_at":ms,"state":"idle"|"running"|"waiting","in_terminal":bool}`.
 
@@ -158,6 +226,45 @@ inside. `allow_session` covers later changes of that kind and nothing else.
 A message that starts with a `/` command is refused with `invalid`: an
 extension's command runs its own code, which no approval covers. Paths and
 `/skill:` are ordinary messages.
+
+## Workspace VM
+
+`workspace_vm: true` advertises the optional Garden installation on Apple
+Silicon. The phone uses its existing Mac unlock gate. Only `workspace.start`
+and `workspace.cancel` are mutations. They require `verified: true` and use
+the same per-phone replay cache as session creation. Never replay them after
+an instance change. Reads do not populate the cache. All parameters are
+exact. No paths, commands or credentials are accepted.
+
+For `read` and `edit`, `text` and `prompt` must be nonblank UTF-8 strings
+without NUL, limited to 16,384 and 16,000 bytes respectively. For `verify`,
+both must be empty. Garden generates the challenge. The optional model ID
+matches `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`. Garden checks the selected model
+against its own ChatGPT account. Omit the field to use the account default.
+The model list contains only `openai-chatgpt` entries, or an empty list and
+`signed_in: false` when signed out.
+
+The Mac acknowledges a valid start with a new random reference. Poll list
+or read for progress. The Mac allows one VM run at a time, including during
+disposal. Summary is `{"run","mode","state","started_at","updated_at"}`.
+Times are RFC 3339 UTC. States match Coding Jobs. List returns at most 20
+entries in reverse start order. Only the originating pairing can read or
+cancel a run. A finished read can include `answer` (65,536 UTF-8 bytes) and,
+for edit only, `edited` (16,384 UTF-8 bytes, possibly empty). These fields
+expire 30 minutes after completion. A failed run may include `failure` as
+`chatgpt_login`, `model_unavailable`, `busy`, `unavailable` or `failed`.
+Unpairing or replacing the Mac registration clears the affected in-memory
+history. Losing the relay alone does not cancel work.
+
+The Mac runs `/usr/bin/python3 -I` with the resolved owner-installed
+`vm_phone.py`. One JSON request goes to stdin followed by EOF. The helper
+receives only `{"action":"models"}` or
+`{"action":"run","mode","text","prompt","model"?}`. The Mac bounds input
+at 262,144 bytes, stdout at 524,288 bytes and discards stderr. Model lookup
+has a 100-second limit and a run has 20 minutes. On cancellation the Mac
+sends TERM to Python and allows 60 seconds for cleanup. Garden owns the VM
+lifecycle. Only the daemon reports a phone-triggered VM run to Coding Jobs
+when opted in, using the same reference and no content.
 
 ## Approval
 

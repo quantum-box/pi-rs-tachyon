@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::approval;
+use crate::models::Choice;
 use crate::transcript::{Call, Transcript, describe};
 
 /// Who advances the session. Never two at once.
@@ -333,13 +334,18 @@ async fn first_words(mut errors: impl tokio::io::AsyncRead + Unpin) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) enum Start<'a> {
+    Resume(Option<&'a Choice>),
+    New(Option<&'a Choice>),
+}
+
 /// Start the process that advances a session for the phone. It asks the hub
 /// before a tool changes anything, and the hub knows whether to pass that on.
 pub(crate) fn spawn(
     pi: &Path,
     id: &str,
     folder: &Path,
-    resume: bool,
+    start: Start<'_>,
     lines: impl Fn(Option<Value>) + Send + Sync + 'static,
 ) -> Result<mpsc::UnboundedSender<Value>> {
     let mut command = tokio::process::Command::new(pi);
@@ -347,10 +353,23 @@ pub(crate) fn spawn(
         .env(crate::hooks::CHILD_ENV, "1")
         .args(["--mode", "rpc", "--acp-permissions", "--workspace"])
         .arg(folder);
-    if resume {
-        command.arg(format!("--resume={id}"));
-    } else {
-        command.arg("--session-id").arg(id);
+    let selection = match start {
+        Start::Resume(model) => {
+            command.arg(format!("--resume={id}"));
+            model
+        }
+        Start::New(model) => {
+            command.arg("--session-id").arg(id);
+            model
+        }
+    };
+    if let Some(model) = selection {
+        command
+            .arg(format!("--provider={}", model.provider))
+            .arg(format!("--model={}", model.id));
+        if model.provider == crate::models::CHATGPT {
+            command.env_remove("PI_RS_MODEL_TOKEN");
+        }
     }
     let mut child = command
         .current_dir(folder)
@@ -749,6 +768,37 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn the_model_choice_is_passed_as_two_literal_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let pi = folder.path().join("pi");
+        std::fs::write(&pi, "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\necho '{}'\n").unwrap();
+        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let model = Choice {
+            provider: crate::models::CHATGPT.into(),
+            id: "model --other".into(),
+        };
+        let (said, mut lines) = mpsc::unbounded_channel();
+        let _commands = spawn(
+            &pi,
+            "s",
+            folder.path(),
+            Start::New(Some(&model)),
+            move |value| {
+                let _ = said.send(value);
+            },
+        )
+        .unwrap();
+        assert_eq!(lines.recv().await.unwrap(), Some(json!({})));
+        let args = std::fs::read_to_string(folder.path().join("args")).unwrap();
+        assert!(
+            args.ends_with("--session-id\ns\n--provider=openai-chatgpt\n--model=model --other\n")
+        );
+        assert!(args.contains("--acp-permissions\n"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_program_that_does_not_start_says_why() {
         use std::os::unix::fs::PermissionsExt;
         let folder = tempfile::tempdir().unwrap();
@@ -760,7 +810,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
         let (said, mut lines) = mpsc::unbounded_channel();
-        let _commands = spawn(&pi, "s", folder.path(), false, move |value| {
+        let _commands = spawn(&pi, "s", folder.path(), Start::New(None), move |value| {
             let _ = said.send(value);
         })
         .unwrap();
