@@ -6,6 +6,8 @@
 #[cfg(unix)]
 mod account;
 #[cfg(unix)]
+mod agent;
+#[cfg(unix)]
 mod approval;
 #[cfg(unix)]
 mod ask;
@@ -19,6 +21,8 @@ mod classifier;
 mod claude;
 #[cfg(unix)]
 mod cli;
+#[cfg(unix)]
+mod codex;
 #[cfg(unix)]
 mod gate;
 #[cfg(unix)]

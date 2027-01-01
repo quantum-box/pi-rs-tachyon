@@ -14,10 +14,11 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
 
 use crate::account::Account;
+use crate::agent::{self, Agent, Programs, Roots, Stored};
 use crate::approval::{self, Decision};
 use crate::bot::{self, Bot};
 use crate::cipher::{Channel, Handshake};
-use crate::claude;
+use crate::codex;
 use crate::gate::{Gate, Mode};
 use crate::jobs::{self, Jobs};
 use crate::models::{self, Choice};
@@ -46,12 +47,8 @@ const TERMINALS_ARRIVE: Duration = Duration::from_secs(6);
 const MOST_SHAKING: usize = 8;
 const SHAKING_LIFETIME: Duration = Duration::from_secs(10);
 
-/// Phones show the text of `failed` as it is.
-const CLAUDE_LOGIN: &str = "コンピュータで Claude Code にログインしてください: claude auth login";
-const CLAUDE_OPEN: &str =
-    "この会話はコンピュータの Claude Code で開いています。そちらを閉じてから送ってください。";
-/// Claude Code is used a lot more than a phone can list. Leave room for pi.
-const MOST_CLAUDE: usize = 50;
+/// Other agents are used a lot more than a phone can list. Leave room for pi.
+const MOST_OF_AGENT: usize = 50;
 
 type Local = mpsc::UnboundedSender<Value>;
 type Answer = std::result::Result<Value, (&'static str, String)>;
@@ -70,6 +67,8 @@ enum Input {
     JobsDenied(jobs::Registration, jobs::Delivery),
     Workspace(workspace::Event),
     ChatGptChecked(Later, PathBuf, bool),
+    /// Codex started a conversation for this first message, or could not.
+    Begun(Box<Begun>),
     /// The result of work done beside the loop, for one phone's request.
     Finished {
         phone: String,
@@ -80,6 +79,13 @@ enum Input {
     Paired(u64, u32, std::result::Result<store::Client, String>),
     Power(Value),
 }
+
+type Begun = (
+    FirstMessage,
+    Value,
+    PathBuf,
+    std::result::Result<codex::Begun, String>,
+);
 
 enum Phone {
     Shaking {
@@ -156,8 +162,10 @@ struct Known {
     title: Option<String>,
     folder: PathBuf,
     bot: Option<Bot>,
-    /// A conversation of Claude Code.
-    claude: bool,
+    /// A conversation of another agent than pi-rs.
+    agent: Option<Agent>,
+    /// Its last run did not end, as far as its file tells.
+    working: bool,
 }
 
 /// What the stored sessions were when they were last read.
@@ -166,8 +174,8 @@ struct Catalog {
     read: Arc<Mutex<HashMap<PathBuf, Option<Known>>>>,
     /// Where the worker for Bots keeps its conversations.
     bots: PathBuf,
-    /// Where Claude Code keeps its own; empty without it.
-    claude: PathBuf,
+    /// Where other agents keep theirs.
+    roots: Roots,
 }
 
 struct Hub {
@@ -189,7 +197,7 @@ struct Hub {
     announced: HashMap<String, (String, String)>,
     /// The pi-rs of the last terminal; it also runs sessions for the phone.
     pi: PathBuf,
-    claude: Option<PathBuf>,
+    programs: Programs,
     /// Do not release the first message until pi confirms the chosen model.
     starting: HashMap<String, FirstMessage>,
     later: HashMap<String, Vec<Later>>,
@@ -265,7 +273,7 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
         sessions: HashMap::new(),
         announced: HashMap::new(),
         pi: beside(std::env::current_exe().ok().as_deref()),
-        claude: claude::program(),
+        programs: Programs::installed(),
         starting: HashMap::new(),
         later: HashMap::new(),
         waits_for_terminals: Instant::now(),
@@ -274,7 +282,7 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
         pairing_ended: None,
         catalog: Catalog {
             bots: bot::root(),
-            claude: claude::root(),
+            roots: Roots::usual(),
             ..Catalog::default()
         },
         bots: Default::default(),
@@ -550,6 +558,10 @@ impl Hub {
                 if let Some(answer) = answer {
                     self.answer(&phone, &id, answer);
                 }
+            }
+            Input::Begun(begun) => {
+                let (first, params, folder, begun) = *begun;
+                self.begun(first, &params, folder, begun);
             }
             Input::Finished { phone, id, answer } => self.answer(&phone, &id, answer),
             Input::PairingReady(local, result) => self.pairing_ready(local, result),
@@ -1501,6 +1513,17 @@ impl Hub {
         params: &Value,
     ) -> Option<Answer> {
         let session = params["session"].as_str().unwrap_or_default().to_owned();
+        // The owner may have gone on at the computer while no phone watched.
+        if matches!(
+            method,
+            "session.open"
+                | "session.prompt"
+                | "session.promptWithModel"
+                | "session.model"
+                | "models.list"
+        ) {
+            self.follow_agents(std::slice::from_ref(&session));
+        }
         if matches!(
             method,
             "session.prompt"
@@ -1576,7 +1599,7 @@ impl Hub {
                     // Showing too much beats hiding sessions behind an error.
                     let archive = store::Archive::load(&directory).unwrap_or_default();
                     let mut listed = live;
-                    let open = claude::open_sessions(&catalog.claude);
+                    let open = catalog.roots.open();
                     for known in sessions(&catalog) {
                         if listed.contains_key(&known.id) {
                             continue;
@@ -1594,11 +1617,11 @@ impl Hub {
                             false,
                             known.bot.as_ref(),
                         );
-                        if known.claude {
-                            summary["agent"] = json!(claude::PROVIDER);
-                            if let Some(busy) = open.get(&known.id) {
+                        if let Some(agent) = known.agent {
+                            summary["agent"] = json!(agent.provider());
+                            if let Some(busy) = open.busy(agent, &known.id, known.working) {
                                 summary["in_terminal"] = json!(true);
-                                summary["state"] = json!(if *busy { "running" } else { "idle" });
+                                summary["state"] = json!(if busy { "running" } else { "idle" });
                             }
                         }
                         listed.insert(known.id, summary);
@@ -1630,7 +1653,7 @@ impl Hub {
                     Err(error) => return Some(Err(error)),
                 };
                 if let Some((provider, model)) = saved
-                    && (provider == models::CHATGPT || provider == claude::PROVIDER)
+                    && (provider == models::CHATGPT || Agent::of(provider).is_some())
                 {
                     let mut checked = params.clone();
                     checked["provider"] = json!(provider);
@@ -1646,7 +1669,7 @@ impl Hub {
                     Ok(folder) => folder,
                     Err(error) => return Some(Err(error)),
                 };
-                self.folder_catalog(phone, id, folder, None, self.claude.clone());
+                self.folder_catalog(phone, id, folder, None, self.programs.clone());
                 None
             }
             "session.model" | "session.createWithModel" | "session.promptWithModel" => {
@@ -1722,8 +1745,8 @@ impl Hub {
                     sessions(&catalog);
                     path_of(&catalog, id)
                 })?;
-                if claude::owns(&catalog.claude, &path) {
-                    return Live::load_claude(&path).ok();
+                if let Some(agent) = catalog.roots.owner(&path) {
+                    return Live::load_agent(agent, &path).ok();
                 }
                 let live = Live::load(&path).ok()?;
                 Some(live.for_bot(Bot::of(&catalog.bots, &path)))
@@ -1941,28 +1964,6 @@ impl Hub {
             Ok(folder) => folder,
             Err(error) => return Some(Err(error)),
         };
-        let session = uuid::Uuid::new_v4().to_string();
-        let claude = model
-            .as_ref()
-            .is_some_and(|model| model.provider == claude::PROVIDER);
-        let sender = match self.spawn(&session, &folder, Start::New(model.as_ref()), claude) {
-            Ok(sender) => sender,
-            Err(error) => return Some(Err(("failed", error.to_string()))),
-        };
-        self.sessions.insert(
-            session.clone(),
-            Live {
-                driver: Driver::Child(sender),
-                review: review::Turn::first(params),
-                prompted: Some(Instant::now()),
-                notices: Notices::for_phone(),
-                claude: claude.then(claude::Stored::default),
-                // Its child reports the real path before anything needs it.
-                ..Live::new(session.clone(), PathBuf::new(), folder)
-            },
-        );
-        self.ask_child(&session, None, json!({"type":"get_state"}));
-        // The first message waits until the session's file is known to ask.
         let first = FirstMessage {
             phone: phone.to_owned(),
             id: id.clone(),
@@ -1970,9 +1971,91 @@ impl Hub {
             model,
             mode,
         };
+        let agent = first
+            .model
+            .as_ref()
+            .and_then(|model| Agent::of(&model.provider));
+        if agent == Some(Agent::Codex) {
+            // It names the conversation itself, so that comes first.
+            let program = match self.programs.path(Agent::Codex) {
+                Ok(program) => program.to_owned(),
+                Err(error) => return Some(Err(("failed", error.to_string()))),
+            };
+            let (inputs, params) = (self.inputs.clone(), params.clone());
+            tokio::spawn(async move {
+                let begun = codex::begin(&program, &folder, first.model.as_ref()).await;
+                let _ = inputs.send(Input::Begun(Box::new((first, params, folder, begun))));
+            });
+            return None;
+        }
+        let session = uuid::Uuid::new_v4().to_string();
+        let start = Start::New(first.model.as_ref());
+        let sender = match self.spawn(&session, &folder, start, agent) {
+            Ok(sender) => sender,
+            Err(error) => return Some(Err(("failed", error.to_string()))),
+        };
+        self.created(session, folder, params, sender, agent, first);
+        None
+    }
+
+    /// Codex told how it names the new conversation, or why it cannot start.
+    fn begun(
+        &mut self,
+        first: FirstMessage,
+        params: &Value,
+        folder: PathBuf,
+        begun: std::result::Result<codex::Begun, String>,
+    ) {
+        let known = |host: &Host| host.client(&first.phone).is_some();
+        if !self.host.as_ref().is_some_and(known) {
+            return;
+        }
+        match begun {
+            Ok(begun) => {
+                let session = begun.id().to_owned();
+                let sender = begun.drive(self.lines(&session));
+                self.created(session, folder, params, sender, Some(Agent::Codex), first);
+            }
+            Err(reason) => {
+                let (phone, id) = (first.phone, first.id);
+                self.answer(&phone, &id, Err(("failed", reason)));
+            }
+        }
+    }
+
+    fn created(
+        &mut self,
+        session: String,
+        folder: PathBuf,
+        params: &Value,
+        sender: mpsc::UnboundedSender<Value>,
+        agent: Option<Agent>,
+        first: FirstMessage,
+    ) {
+        self.sessions.insert(
+            session.clone(),
+            Live {
+                driver: Driver::Child(sender),
+                review: review::Turn::first(params),
+                prompted: Some(Instant::now()),
+                notices: Notices::for_phone(),
+                agent: agent.map(Stored::new),
+                // Its child reports the real path before anything needs it.
+                ..Live::new(session.clone(), PathBuf::new(), folder)
+            },
+        );
+        self.ask_child(&session, None, json!({"type":"get_state"}));
+        // The first message waits until the session's file is known to ask.
         self.starting.insert(session, first);
         self.sessions_changed();
-        None
+    }
+
+    /// Takes what a session's child says.
+    fn lines(&self, id: &str) -> impl Fn(Option<Value>) + Send + Sync + 'static {
+        let (inputs, session) = (self.inputs.clone(), id.to_owned());
+        move |value| {
+            let _ = inputs.send(Input::Child(session.clone(), value));
+        }
     }
 
     fn spawn(
@@ -1980,20 +2063,16 @@ impl Hub {
         id: &str,
         folder: &Path,
         start: Start<'_>,
-        claude: bool,
+        agent: Option<Agent>,
     ) -> Result<mpsc::UnboundedSender<Value>> {
-        let (inputs, session) = (self.inputs.clone(), id.to_owned());
-        let lines = move |value| {
-            let _ = inputs.send(Input::Child(session.clone(), value));
-        };
-        if !claude {
-            return spawn(&self.pi, id, folder, start, lines);
+        let lines = self.lines(id);
+        match agent {
+            None => spawn(&self.pi, id, folder, start, lines),
+            Some(agent) => {
+                let roots = &self.catalog.roots;
+                roots.spawn(agent, &self.programs, id, folder, start, lines)
+            }
         }
-        let program = self
-            .claude
-            .as_ref()
-            .ok_or_else(|| Error::Config("Claude Code is not installed".into()))?;
-        claude::spawn(program, &self.catalog.claude, id, folder, start, lines)
     }
 
     /// Send a command to a session's child. The phone gets its answer.
@@ -2004,6 +2083,12 @@ impl Hub {
             uuid::Uuid::new_v4()
         );
         command["id"] = json!(id);
+        if command["type"] == "prompt"
+            && let Some(live) = self.sessions.get_mut(session)
+            && matches!(live.driver, Driver::Child(_))
+        {
+            live.unanswered = Some(Instant::now());
+        }
         if let Some((phone, request)) = phone {
             if command["type"] == "prompt"
                 && self.sessions.get(session).is_some_and(|live| !live.running)
@@ -2153,9 +2238,11 @@ impl Hub {
         let live = self.live(session)?;
         let path = live.path.clone();
         let gate = live.gate(&directory);
-        let claude = live.claude.is_some();
-        if claude && claude::open_sessions(&self.catalog.claude).contains_key(session) {
-            return Err(("busy", CLAUDE_OPEN.into()));
+        let agent = live.agent.as_ref().map(Stored::agent);
+        if let Some(agent) = agent
+            && self.catalog.roots.open().has(agent, session)
+        {
+            return Err(("busy", agent.open().into()));
         }
         // pi-rs locks the file it works on, also in a terminal that does not
         // run this extension. Hold the lock until the file is gone.
@@ -2167,10 +2254,16 @@ impl Hub {
         if file.try_lock().is_err() {
             return Err(("busy", "pi has this session open".into()));
         }
-        let removed = if claude {
-            claude::delete(&path)
-        } else {
-            std::fs::remove_file(&path)
+        let removed = match agent {
+            None => std::fs::remove_file(&path),
+            Some(Agent::Claude) => crate::claude::delete(&path),
+            Some(Agent::Codex) => {
+                // It keeps more than the file, so it removes all of that.
+                drop(file);
+                let program = self.programs.path(Agent::Codex);
+                let program = program.map_err(|error| ("failed", error.to_string()))?;
+                tokio::task::block_in_place(|| codex::delete(program, session))
+            }
         };
         removed.map_err(|error| ("failed", error.to_string()))?;
         gate.forget();
@@ -2191,19 +2284,21 @@ impl Hub {
             return Ok(());
         }
         let folder = live.folder.clone();
-        let claude = live.claude.is_some();
+        let agent = live.agent.as_ref().map(Stored::agent);
         if !folder.is_dir() {
             return Err(("not_found", "the folder of this session is gone".into()));
         }
-        if claude && claude::open_sessions(&self.catalog.claude).contains_key(id) {
-            return Err(("failed", CLAUDE_OPEN.into()));
+        if let Some(agent) = agent
+            && self.catalog.roots.open().has(agent, id)
+        {
+            return Err(("failed", agent.open().into()));
         }
         let sender = self
-            .spawn(id, &folder, Start::Resume(choice), claude)
+            .spawn(id, &folder, Start::Resume(choice), agent)
             .map_err(|error| ("failed", error.to_string()))?;
         if let Some(live) = self.sessions.get_mut(id) {
             live.driver = Driver::Child(sender);
-            live.in_claude = false;
+            live.elsewhere = false;
         }
         Ok(())
     }
@@ -2349,25 +2444,20 @@ impl Hub {
         id: &Value,
         folder: PathBuf,
         current: Option<(String, String)>,
-        claude: Option<PathBuf>,
+        programs: Programs,
     ) {
         let (inputs, phone, id) = (self.inputs.clone(), phone.to_owned(), id.clone());
         let (pi, directory) = (self.pi.clone(), self.directory.clone());
         tokio::spawn(async move {
-            let claude = async {
-                match claude {
-                    Some(program) => claude::models(&program, &directory).await,
-                    None => None,
-                }
-            };
-            let (general, account, claude) = tokio::join!(
+            let (general, account, claude, codex) = tokio::join!(
                 models::for_folder(&pi, &folder),
                 models::chatgpt(&pi, &directory),
-                claude
+                programs.models(Agent::Claude, &directory),
+                programs.models(Agent::Codex, &directory)
             );
             let mut result = models::combined(general, account);
             if let Some(rows) = result["models"].as_array_mut() {
-                rows.extend(claude.into_iter().flatten());
+                rows.extend(claude.into_iter().chain(codex).flatten());
             }
             if let Some((provider, model)) = current {
                 result["current"] = json!({"provider":provider,"id":model});
@@ -2380,32 +2470,29 @@ impl Hub {
         });
     }
 
-    /// A conversation of Claude Code stays with its models.
-    fn claude_catalog(&self, phone: &str, id: &Value, current: Option<String>) {
+    /// A conversation of another agent stays with its models.
+    fn agent_catalog(&self, agent: Agent, phone: &str, id: &Value, current: Option<String>) {
         let (inputs, phone, id) = (self.inputs.clone(), phone.to_owned(), id.clone());
-        let (program, directory) = (self.claude.clone(), self.directory.clone());
+        let (programs, directory) = (self.programs.clone(), self.directory.clone());
         tokio::spawn(async move {
-            let rows = match program {
-                Some(program) => claude::models(&program, &directory).await,
-                None => None,
-            };
-            let answer = match rows {
+            let provider = agent.provider();
+            let answer = match programs.models(agent, &directory).await {
                 Some(mut rows) => {
                     // A conversation from the computer names its exact model.
                     if let Some(current) = &current
                         && !rows.iter().any(|row| row["id"] == current.as_str())
                     {
                         rows.push(json!({
-                            "provider":claude::PROVIDER,"id":current,"name":current
+                            "provider":provider,"id":current,"name":current
                         }));
                     }
                     Ok(json!({
                         "models":rows,"signed_in":null,
                         "current":current
-                            .map(|model| json!({"provider":claude::PROVIDER,"id":model}))
+                            .map(|model| json!({"provider":provider,"id":model}))
                     }))
                 }
-                None => Err(("failed", CLAUDE_LOGIN.into())),
+                None => Err(("failed", agent.login().into())),
             };
             let _ = inputs.send(Input::Finished { phone, id, answer });
         });
@@ -2418,9 +2505,10 @@ impl Hub {
             Ok(live) => live,
             Err(error) => return Some(Err(error)),
         };
-        if live.claude.is_some() {
+        if let Some(stored) = &live.agent {
+            let agent = stored.agent();
             let current = live.transcript.model.clone().map(|(_, model)| model);
-            self.claude_catalog(phone, id, current);
+            self.agent_catalog(agent, phone, id, current);
             return None;
         }
         if matches!(live.driver, Driver::None)
@@ -2432,7 +2520,7 @@ impl Hub {
         {
             let folder = live.folder.clone();
             let current = live.transcript.model.clone();
-            self.folder_catalog(phone, id, folder, current, None);
+            self.folder_catalog(phone, id, folder, current, Programs::default());
             return None;
         }
         if let Err(error) = self.driven(session, None) {
@@ -2466,14 +2554,14 @@ impl Hub {
             Ok(live) => live,
             Err(error) => return Some(Err(error)),
         };
-        if live.claude.is_some() != (provider == claude::PROVIDER) {
+        if live.agent.as_ref().map(Stored::agent) != Agent::of(provider) {
             return Some(Err((
                 "invalid",
-                "start a new conversation to change between Claude Code and pi".into(),
+                "start a new conversation to change between pi, Claude Code and Codex".into(),
             )));
         }
-        if live.claude.is_some() && matches!(live.driver, Driver::None) {
-            // The next message starts Claude Code with it.
+        if live.agent.is_some() && matches!(live.driver, Driver::None) {
+            // The next message starts the agent with it.
             live.transcript.select_model(provider, model);
             return Some(Ok(json!({})));
         }
@@ -2669,19 +2757,20 @@ impl Hub {
                 }
                 live.settle();
                 live.prompted = None;
+                live.unanswered = None;
                 if matches!(live.driver, Driver::Child(_) | Driver::Closing) {
                     live.driver = Driver::None;
                 }
-                if let Some(stored) = &mut live.claude {
+                if let Some(stored) = &mut live.agent {
                     if !live.path.is_file()
-                        && let Some(path) = claude::locate(&self.catalog.claude, id)
+                        && let Some(path) = self.catalog.roots.locate(stored.agent(), id)
                     {
                         live.path = path;
                     }
                     // The phone already has what this process wrote.
                     let steps = tokio::task::block_in_place(|| stored.follow(&live.path));
                     for step in steps {
-                        if let claude::Step::Title(title) = step {
+                        if let crate::claude::Step::Title(title) = step {
                             live.transcript.title = Some(title);
                         }
                     }
@@ -2791,6 +2880,13 @@ impl Hub {
             return;
         };
         if own.starts_with("prompt:") {
+            if let Some(live) = self.sessions.get_mut(session)
+                && live.unanswered.take().is_some()
+                && !live.running
+            {
+                // Its run is about to start.
+                live.prompted = Some(Instant::now());
+            }
             let accepted = value["success"] == true
                 && self
                     .host
@@ -2858,7 +2954,7 @@ impl Hub {
                 else {
                     return;
                 };
-                if live.claude.is_some() {
+                if live.agent.is_some() {
                     record.id = live.transcript.next_record();
                 }
                 let title = live.transcript.title.clone();
@@ -2887,6 +2983,7 @@ impl Hub {
             }
             Some("agent_started" | "agent_start") => {
                 live.prompted = None;
+                live.unanswered = None;
                 if !std::mem::replace(&mut live.running, true) {
                     live.emit_state();
                 }
@@ -2962,17 +3059,14 @@ impl Hub {
             return;
         };
         let path = live.path.clone();
-        let claude = live.claude.is_some();
-        let fresh = tokio::task::block_in_place(|| {
-            if claude {
-                Live::load_claude(&path)
-            } else {
-                Live::load(&path)
-            }
+        let agent = live.agent.as_ref().map(Stored::agent);
+        let fresh = tokio::task::block_in_place(|| match agent {
+            Some(agent) => Live::load_agent(agent, &path),
+            None => Live::load(&path),
         });
         if let Ok(fresh) = fresh {
             live.transcript = fresh.transcript;
-            live.claude = fresh.claude;
+            live.agent = fresh.agent;
             self.reopen(id);
         }
     }
@@ -3099,7 +3193,7 @@ impl Hub {
             })
             .collect();
         self.follow_bots(&watched);
-        self.follow_claude(&watched);
+        self.follow_agents(&watched);
         for live in self.sessions.values_mut() {
             if !live.busy()
                 && matches!(live.driver, Driver::Child(_))
@@ -3174,34 +3268,46 @@ impl Hub {
         }
     }
 
-    /// Claude Code at the computer tells nothing by itself: read what it added
+    /// Another agent at the computer tells nothing by itself: read what it added
     /// to the conversations that phones look at.
-    fn follow_claude(&mut self, watched: &[String]) {
+    fn follow_agents(&mut self, watched: &[String]) {
         let followed: Vec<&String> = watched
             .iter()
             .filter(|id| {
-                self.sessions.get(*id).is_some_and(|live| {
-                    live.claude.is_some() && matches!(live.driver, Driver::None)
-                })
+                self.sessions
+                    .get(*id)
+                    .is_some_and(|live| live.agent.is_some() && matches!(live.driver, Driver::None))
             })
             .collect();
         if followed.is_empty() {
             return;
         }
-        let open = claude::open_sessions(&self.catalog.claude);
+        let roots = self.catalog.roots.clone();
+        let open = roots.open();
         let mut changed = false;
         for id in followed {
             let Some(live) = self.sessions.get_mut(id) else {
                 continue;
             };
-            let Some(stored) = &mut live.claude else {
+            let Some(stored) = &mut live.agent else {
                 continue;
             };
+            let agent = stored.agent();
+            // Codex goes on in another file after the owner went back.
+            if agent == Agent::Codex
+                && let Some(path) = roots.locate(agent, id)
+                && path != live.path
+            {
+                live.path = path;
+                self.rebuild(id);
+                continue;
+            }
             let steps = tokio::task::block_in_place(|| stored.follow(&live.path));
+            let busy = open.busy(agent, id, stored.working());
             let applied = live.transcript.add(steps);
-            let running = open.get(id) == Some(&true);
-            let in_claude = open.contains_key(id);
-            changed |= std::mem::replace(&mut live.in_claude, in_claude) != in_claude;
+            let running = busy == Some(true);
+            let elsewhere = busy.is_some();
+            changed |= std::mem::replace(&mut live.elsewhere, elsewhere) != elsewhere;
             if std::mem::replace(&mut live.running, running) != running {
                 live.emit_state();
                 changed = true;
@@ -3310,9 +3416,9 @@ pub(crate) fn clean_label(label: &str) -> String {
         .to_owned()
 }
 
-/// Whether a phone started or continued this conversation of Claude Code.
-fn started_here(remote: &Path, id: &str) -> bool {
-    Gate::new(remote, &remote.join("claude").join(id)).spoken()
+/// Whether a phone started or continued this conversation of another agent.
+fn started_here(remote: &Path, agent: Agent, id: &str) -> bool {
+    Gate::new(remote, &remote.join(agent.directory()).join(id)).spoken()
 }
 
 fn path_of(catalog: &Catalog, id: &str) -> Option<PathBuf> {
@@ -3361,15 +3467,20 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
         .collect();
     files.sort_by(|left, right| right.cmp(left));
     files.truncate(200);
-    let mut claudes: Vec<_> = claude::files(&catalog.claude)
-        .into_iter()
-        .filter_map(dated)
-        .collect();
-    claudes.sort_by(|left, right| right.cmp(left));
-    claudes.truncate(200);
-    files.extend(claudes);
+    for agent in [Agent::Claude, Agent::Codex] {
+        let mut others: Vec<_> = catalog
+            .roots
+            .files(agent)
+            .into_iter()
+            .filter_map(dated)
+            .collect();
+        others.sort_by(|left, right| right.cmp(left));
+        others.truncate(200);
+        files.extend(others);
+    }
     files.sort_by(|left, right| right.cmp(left));
-    let (bots, root, remote) = (&catalog.bots, &catalog.claude, store::directory());
+    let (bots, roots, remote) = (&catalog.bots, &catalog.roots, store::directory());
+    let names = codex::names(&roots.codex);
     let mut catalog = catalog
         .read
         .lock()
@@ -3381,17 +3492,22 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
             .and_then(Option::as_ref)
             .is_some_and(|known| known.modified == *modified);
         if !fresh {
-            let known = if claude::owns(root, path) {
-                claude::peek(path).map(|peek| Known {
+            let known = if let Some(agent) = roots.owner(path) {
+                let peek = match agent {
+                    Agent::Claude => crate::claude::peek(path),
+                    Agent::Codex => codex::peek(path),
+                };
+                peek.map(|peek: agent::Peek| Known {
                     modified: *modified,
                     // Work of other programs stays out of the list.
                     title: peek
                         .title
-                        .filter(|_| !peek.automatic || started_here(&remote, &peek.id)),
+                        .filter(|_| !peek.automatic || started_here(&remote, agent, &peek.id)),
                     id: peek.id,
                     folder: peek.folder,
                     bot: None,
-                    claude: true,
+                    agent: Some(agent),
+                    working: peek.working,
                 })
             } else {
                 Live::load(path)
@@ -3403,7 +3519,8 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
                         title: live.transcript.title,
                         folder: live.folder,
                         bot: live.bot,
-                        claude: false,
+                        agent: None,
+                        working: false,
                     })
             };
             catalog.insert(path.clone(), known);
@@ -3423,15 +3540,26 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
         .filter(|known| known.bot.is_none())
         .map(|known| known.id.clone())
         .collect();
-    let mut claudes = 0;
+    let mut counts = HashMap::new();
     known
         .into_iter()
         .filter(|known| known.bot.is_none() || !own.contains(&known.id))
         // A session nobody wrote in is not worth showing.
         .filter(|known| known.title.is_some())
+        .map(|mut known| {
+            if known.agent == Some(Agent::Codex)
+                && let Some(name) = names.get(&known.id)
+            {
+                known.title = Some(name.clone());
+            }
+            known
+        })
         .filter(|known| {
-            claudes += usize::from(known.claude);
-            !known.claude || claudes <= MOST_CLAUDE
+            known.agent.is_none_or(|agent| {
+                let count = counts.entry(agent.provider()).or_insert(0);
+                *count += 1;
+                *count <= MOST_OF_AGENT
+            })
         })
         .collect()
 }
@@ -3439,6 +3567,7 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claude;
     use crate::transcript::Transcript;
 
     struct World {
@@ -3493,7 +3622,7 @@ mod tests {
                 sessions: HashMap::new(),
                 announced: HashMap::new(),
                 pi: "pi".into(),
-                claude: None,
+                programs: Programs::default(),
                 starting: HashMap::new(),
                 later: HashMap::new(),
                 waits_for_terminals: Instant::now() - TERMINALS_ARRIVE,
@@ -3540,8 +3669,8 @@ mod tests {
             let (sender, terminal) = mpsc::unbounded_channel();
             self.hub.locals.insert(1, sender);
             let mut live = Live {
-                in_claude: false,
-                claude: None,
+                elsewhere: false,
+                agent: None,
                 id: "s".into(),
                 path: "/s.jsonl".into(),
                 folder: "/".into(),
@@ -3553,6 +3682,7 @@ mod tests {
                 review: Default::default(),
                 used: Instant::now(),
                 prompted: None,
+                unanswered: None,
                 notices: Notices::default(),
                 bot: None,
                 length: 0,
@@ -5387,8 +5517,8 @@ else:
         assert!(world.join(1, &owner));
         let folder = world._directory.path().canonicalize().unwrap().join("work");
         std::fs::create_dir(&folder).unwrap();
-        world.hub.claude = claude::program();
-        world.hub.catalog.claude = claude::root();
+        world.hub.programs.claude = claude::program();
+        world.hub.catalog.roots.claude = claude::root();
         // The phone only offers folders with a conversation.
         let id = uuid::Uuid::new_v4().to_string();
         let projects = claude::root()
@@ -5473,7 +5603,7 @@ else:
                 })
                 .collect::<Vec<_>>()
         };
-        let stored = Live::load_claude(&path).unwrap();
+        let stored = Live::load_agent(Agent::Claude, &path).unwrap();
         assert_eq!(kinds(&stored.transcript.snapshot()), kinds(&shown));
         world.hub.sessions.get_mut(&session).unwrap().used = Instant::now();
         world
@@ -5528,7 +5658,10 @@ else:
         assert!(!path.exists());
         std::fs::remove_file(earlier).unwrap();
         std::fs::remove_dir(projects).unwrap();
-        let _ = std::fs::remove_dir(path.parent().unwrap());
+        // Claude Code may have made an empty one in there.
+        let project = path.parent().unwrap();
+        let _ = std::fs::remove_dir(project.join("memory"));
+        let _ = std::fs::remove_dir(project);
     }
 
     /// A Claude Code that answers without a model: it asks before it writes.
@@ -5577,8 +5710,8 @@ done
             ),
         )
         .unwrap();
-        world.hub.claude = Some(program);
-        world.hub.catalog.claude = config;
+        world.hub.programs.claude = Some(program);
+        world.hub.catalog.roots.claude = config;
         (world, folder, id)
     }
 
@@ -5627,11 +5760,50 @@ done
         assert!(args.contains("--setting-sources=user"));
     }
 
+    /// Opening a long conversation on a busy computer can outlast every other
+    /// wait. The message that it is opened for is not lost meanwhile.
+    #[test]
+    fn a_child_that_has_not_answered_yet_is_not_idle() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let (child, mut heard) = mpsc::unbounded_channel();
+        let _ = world.waiting_session("bash");
+        let id = "s".to_owned();
+        let live = world.hub.sessions.get_mut(&id).unwrap();
+        live.settle();
+        live.driver = Driver::Child(child);
+        world.hub.ask_child(
+            &id,
+            Some((&owner.key, &json!("p"))),
+            json!({"type":"prompt","message":"hi"}),
+        );
+        let long_ago = Instant::now() - IDLE_CHILD * 3;
+        let live = world.hub.sessions.get_mut(&id).unwrap();
+        (live.used, live.unanswered) = (long_ago, Some(long_ago));
+        world.hub.sweep();
+        assert!(matches!(world.hub.sessions[&id].driver, Driver::Child(_)));
+        // Between the answer and the start of the run it is at work, too.
+        let asked = heard.try_recv().unwrap();
+        world.hub.child(
+            &id,
+            Some(json!({"type":"response","id":asked["id"],"success":true,"data":{}})),
+        );
+        assert!(world.hub.sessions[&id].busy());
+        for kind in ["agent_start", "agent_settled"] {
+            world.hub.child(&id, Some(json!({"type":kind})));
+        }
+        let live = world.hub.sessions.get_mut(&id).unwrap();
+        assert!(!live.busy());
+        live.used = long_ago;
+        world.hub.sweep();
+        assert!(matches!(world.hub.sessions[&id].driver, Driver::Closing));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_slow_start_is_not_idle() {
         let owner = phone();
         let (mut world, folder, _) = with_claude(&owner);
-        let program = world.hub.claude.clone().unwrap();
+        let program = world.hub.programs.claude.clone().unwrap();
         std::fs::write(&program, "#!/bin/sh\necho '{\"type\":\"note\"}'\nread -r line\necho 'No disk' >&2\nread -r line\n").unwrap();
         world.hub.request(1, &owner.key, &json!({"id":"1","method":"session.createWithModel",
             "params":{"folder":folder,"provider":claude::PROVIDER,"id":"opus","aiReview":true,"text":"Hi"}}));
@@ -5654,8 +5826,8 @@ done
         let (mut world, _, id) = with_claude(&owner);
         let known = sessions(&world.hub.catalog);
         let known = known.iter().find(|known| known.id == id).unwrap();
-        assert!(known.claude && known.title.as_deref() == Some("Earlier"));
-        let note = world.hub.catalog.claude.join("sessions/1.json");
+        assert!(known.agent == Some(Agent::Claude) && known.title.as_deref() == Some("Earlier"));
+        let note = world.hub.catalog.roots.claude.join("sessions/1.json");
         std::fs::write(
             &note,
             json!({"pid":std::process::id(),"sessionId":id,"status":"idle"}).to_string(),
@@ -5665,7 +5837,7 @@ done
         let refused = world
             .asks(&owner, "1", "session.prompt", prompt.clone())
             .await;
-        assert_eq!(refused["error"]["message"], CLAUDE_OPEN);
+        assert_eq!(refused["error"]["message"], Agent::Claude.open());
         let refused = world
             .asks(&owner, "2", "session.delete", json!({"session":id}))
             .await;
@@ -5688,6 +5860,42 @@ done
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_that_comes_back_sees_what_was_said_at_the_computer() {
+        use std::io::Write;
+        let owner = phone();
+        let (mut world, _, id) = with_claude(&owner);
+        world.hub.open(1, &id, &json!({})).unwrap();
+        world.hub.request(
+            1,
+            &owner.key,
+            &json!({"id":"c","method":"session.close","params":{"session":id}}),
+        );
+        let path = world.hub.sessions[&id].path.clone();
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        for line in [
+            json!({"type":"user","uuid":"c","parentUuid":"b","message":{"content":"Next"}}),
+            json!({"type":"assistant","uuid":"d","parentUuid":"c","message":{
+                "id":"m9","model":"claude-y","content":[{"type":"text","text":"Yes"}]}}),
+        ] {
+            writeln!(file, "{line}").unwrap();
+        }
+        let prompt = json!({"session":id,"text":"More","aiReview":true});
+        let taken = world.asks(&owner, "1", "session.prompt", prompt).await;
+        assert!(taken["error"].is_null(), "{taken}");
+        let args = std::fs::read_to_string(world._directory.path().join("args")).unwrap();
+        assert!(args.contains("--model=claude-y"), "{args}");
+        let items = world.hub.sessions[&id].transcript.snapshot();
+        let said: Vec<_> = items
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        assert!(
+            said.windows(2).any(|pair| pair == ["Next", "Yes"]),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_phone_sees_what_is_typed_into_claude_code_at_the_computer() {
         use std::io::Write;
         let owner = phone();
@@ -5705,5 +5913,390 @@ done
         let items = world.hub.sessions[&id].transcript.snapshot();
         assert_eq!(items.last().unwrap()["text"], "Next");
         assert_eq!(items.len(), 3);
+    }
+
+    /// Uses the owner's Codex plan for a few very short turns.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a signed-in Codex"]
+    async fn real_codex_works_for_a_phone() {
+        /// Allow what it asks until the turn is over.
+        async fn allow(
+            world: &mut World,
+            owner: &TestPhone,
+            session: &str,
+            id: &str,
+        ) -> Vec<Value> {
+            let mut allowed = Vec::new();
+            loop {
+                world
+                    .until("a question or the end", |hub| {
+                        let live = &hub.sessions[session];
+                        !live.asked.is_empty() || !live.busy()
+                    })
+                    .await;
+                let Some(asked) = world.hub.sessions[session].asked.values().next() else {
+                    return allowed;
+                };
+                let shown = asked.shown.clone();
+                eprintln!("{shown}");
+                let answer = world
+                    .asks(
+                        owner,
+                        &format!("{id}-{}", allowed.len()),
+                        "approval.answer",
+                        json!({"session":session,"approval":shown["id"],
+                            "decision":"allow_once","verified":true}),
+                    )
+                    .await;
+                assert!(answer["error"].is_null(), "{answer}");
+                allowed.push(shown);
+            }
+        }
+
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        let base = world._directory.path().canonicalize().unwrap();
+        let folder = base.join("work");
+        std::fs::create_dir(&folder).unwrap();
+        let program = codex::program().unwrap();
+        world.hub.programs.codex = Some(program.clone());
+        world.hub.catalog.roots.codex = codex::root();
+        // The phone only offers folders with a conversation. This one is not
+        // among the owner's.
+        let projects = base.join("claude/projects/-work");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(
+            projects.join(format!("{}.jsonl", uuid::Uuid::new_v4())),
+            format!(
+                "{}\n",
+                json!({"type":"user","uuid":"a","parentUuid":null,"cwd":folder,
+                    "entrypoint":"cli","message":{"role":"user","content":"Earlier"}})
+            ),
+        )
+        .unwrap();
+        world.hub.catalog.roots.claude = base.join("claude");
+        let rows = codex::models(&program, &folder).await.unwrap();
+        eprintln!("{rows:?}");
+        let model = rows
+            .iter()
+            .find(|row| row["id"].as_str().unwrap().contains("mini"))
+            .unwrap_or(&rows[0])["id"]
+            .clone();
+
+        let answer = world
+            .asks(
+                &owner,
+                "1",
+                "session.createWithModel",
+                json!({
+                    "folder":folder,"provider":codex::PROVIDER,"id":model,"aiReview":true,
+                    "mode":"confirm",
+                    "text":"Use apply_patch to create a.txt with the text hello. Then say done."
+                }),
+            )
+            .await;
+        eprintln!("{answer}");
+        let session = answer["result"]["session"].as_str().unwrap().to_owned();
+        world
+            .until("approval", |hub| !hub.sessions[&session].asked.is_empty())
+            .await;
+        assert!(!folder.join("a.txt").exists());
+        let allowed = allow(&mut world, &owner, &session, "a").await;
+        assert!(allowed.iter().any(|shown| shown["diff"].is_string()));
+        assert!(folder.join("a.txt").exists());
+
+        world
+            .asks(
+                &owner,
+                "2",
+                "session.prompt",
+                json!({"session":session,"aiReview":true,
+                    "text":"Run this shell command: touch b.txt"}),
+            )
+            .await;
+        assert!(!allow(&mut world, &owner, &session, "b").await.is_empty());
+        assert!(folder.join("b.txt").exists());
+        let live = world.hub.sessions.get_mut(&session).unwrap();
+        live.transcript.flush();
+        let shown = live.transcript.snapshot();
+        eprintln!("{shown:#?}");
+
+        // It ends by itself, and the next message continues the conversation.
+        world
+            .until("the end of the process", |hub| {
+                matches!(hub.sessions[&session].driver, Driver::None)
+            })
+            .await;
+        let path = world.hub.sessions[&session].path.clone();
+        assert!(path.is_file());
+        let kinds = |items: &[Value]| {
+            items
+                .iter()
+                .map(|item| {
+                    (
+                        item["kind"].clone(),
+                        item["title"].clone(),
+                        item["text"].clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let stored = Live::load_agent(Agent::Codex, &path).unwrap();
+        assert_eq!(kinds(&stored.transcript.snapshot()), kinds(&shown));
+        world.hub.sessions.get_mut(&session).unwrap().used = Instant::now();
+        world
+            .asks(
+                &owner,
+                "3",
+                "session.prompt",
+                json!({"session":session,"aiReview":true,
+                    "text":"Which file did you create first? Answer with its name only."}),
+            )
+            .await;
+        allow(&mut world, &owner, &session, "c").await;
+        let live = world.hub.sessions.get_mut(&session).unwrap();
+        live.transcript.flush();
+        let last = live.transcript.snapshot().last().unwrap().clone();
+        assert!(last["text"].as_str().unwrap().contains("a.txt"), "{last}");
+
+        // A long answer can be stopped.
+        world
+            .asks(
+                &owner,
+                "4",
+                "session.prompt",
+                json!({"session":session,"aiReview":true,
+                    "text":"Without any tool, write a story of 3000 words about a lighthouse."}),
+            )
+            .await;
+        world
+            .until("text", |hub| hub.sessions[&session].transcript.has_unsent())
+            .await;
+        world
+            .asks(&owner, "5", "session.abort", json!({"session":session}))
+            .await;
+        world
+            .until("the stop", |hub| !hub.sessions[&session].busy())
+            .await;
+        world
+            .until("the end of the process", |hub| {
+                matches!(hub.sessions[&session].driver, Driver::None)
+            })
+            .await;
+        let answer = world
+            .asks(&owner, "6", "session.delete", json!({"session":session}))
+            .await;
+        assert!(answer["error"].is_null(), "{answer}");
+        assert!(!path.exists());
+    }
+
+    /// A Codex that answers without a model: it asks before it writes.
+    const FAKE_CODEX: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+echo "$*" >> "$here/codex-args"
+if [ "$1" = delete ]; then rm "$here"/codex-home/sessions/*/*/*/*"$3"*; exit; fi
+thread=00000000-0000-4000-8000-000000000001
+answer() { printf '%s\n' '{"id":'"$id"',"result":'"$1"'}'; }
+tell() { printf '%s\n' '{"method":"'"$1"'","params":{"threadId":"'$thread'",'"$2"'}}'; }
+while read -r line; do
+  printf '%s\n' "$line" >> "$here/codex-heard"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\),"method".*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) answer '{}';;
+    *'"method":"account/read"'*) answer '{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}';;
+    *'"method":"model/list"'*) answer '{"data":[{"model":"gpt","displayName":"GPT"},{"model":"old","hidden":true}]}';;
+    *'"method":"config/read"'*) answer '{"config":{"mcp_servers":{"mail":{}}}}';;
+    *'"method":"thread/'*)
+      case "$line" in *'"threadId":"'*) thread=$(printf '%s\n' "$line" | sed 's/.*"threadId":"\([^"]*\)".*/\1/');; esac
+      answer '{"thread":{"id":"'$thread'","path":"'"$here"'/codex-home/rollout"},"model":"gpt","approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"'"$(cat "$here/sandbox" 2>/dev/null || echo readOnly)"'","networkAccess":false}}';;
+    *'"method":"turn/start"'*)
+      answer '{"turn":{"id":"t1"}}'
+      tell item/started '"item":{"type":"fileChange","id":"f","status":"inProgress","changes":[{"path":"'"$PWD"'/a.txt","kind":{"type":"add"},"diff":"x\n"}]}'
+      echo '{"id":0,"method":"item/fileChange/requestApproval","params":{"threadId":"'$thread'","itemId":"f","grantRoot":null}}';;
+    *'"decision":"accept"'*)
+      tell item/completed '"item":{"type":"fileChange","id":"f","status":"completed","changes":[]}'
+      tell item/completed '"item":{"type":"agentMessage","id":"m","text":"Done"}'
+      tell turn/completed '"turn":{"id":"t1","status":"completed"}';;
+  esac
+done
+"#;
+
+    /// A hub with that program and one stored conversation.
+    fn with_codex(owner: &TestPhone) -> (World, PathBuf, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut world = World::new(&[owner]);
+        assert!(world.join(1, owner));
+        let base = world._directory.path().canonicalize().unwrap();
+        let program = base.join("codex");
+        std::fs::write(&program, FAKE_CODEX).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (folder, home) = (base.join("work"), base.join("codex-home"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir_all(home.join("sessions/2027/01/02")).unwrap();
+        std::fs::create_dir_all(home.join("thread-writer-locks")).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            home.join(format!(
+                "sessions/2027/01/02/rollout-2027-01-02T03-04-05-{id}.jsonl"
+            )),
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"type":"session_meta","payload":{"id":id,"cwd":folder,"source":"cli"}}),
+                json!({"type":"turn_context","payload":{"model":"gpt"}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"Earlier"}})
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(&world.hub.directory).unwrap();
+        world.hub.programs.codex = Some(program);
+        world.hub.catalog.roots.codex = home;
+        (world, folder, id)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_starts_codex_and_allows_what_it_does() {
+        let owner = phone();
+        let (mut world, folder, _) = with_codex(&owner);
+        world.hub.request(
+            1,
+            &owner.key,
+            &json!({"id":"0","method":"models.forFolder","params":{"folder":folder}}),
+        );
+        let offered = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match world._inputs.recv().await.unwrap() {
+                    Input::Finished { answer, .. } => return answer.unwrap(),
+                    input => world.hub.handle(input),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let rows = offered["models"].as_array().unwrap();
+        assert!(rows.contains(&json!({"provider":"codex","id":"gpt","name":"GPT"})));
+        assert!(!rows.iter().any(|row| row["id"] == "old"));
+        let answer = world
+            .asks(
+                &owner,
+                "1",
+                "session.createWithModel",
+                json!({"folder":folder,"provider":codex::PROVIDER,"id":"gpt",
+                    "aiReview":true,"mode":"confirm","text":"Write it"}),
+            )
+            .await;
+        // Codex named it.
+        let session = answer["result"]["session"].as_str().unwrap().to_owned();
+        assert_eq!(session, "00000000-0000-4000-8000-000000000001");
+        world
+            .until("approval", |hub| !hub.sessions[&session].asked.is_empty())
+            .await;
+        let live = &world.hub.sessions[&session];
+        assert_eq!(live.summary()["agent"], codex::PROVIDER);
+        let asked = live.asked.values().next().unwrap().shown.clone();
+        assert!(asked["diff"].as_str().unwrap().contains("+x"));
+        assert_eq!(asked["can_allow_session"], true);
+        world
+            .asks(
+                &owner,
+                "2",
+                "approval.answer",
+                json!({"session":session,"approval":asked["id"],
+                    "decision":"allow_once","verified":true}),
+            )
+            .await;
+        world
+            .until("the end", |hub| !hub.sessions[&session].busy())
+            .await;
+        let items = world.hub.sessions[&session].transcript.snapshot();
+        let kinds: Vec<_> = items.iter().map(|item| item["kind"].clone()).collect();
+        assert_eq!(kinds, ["user", "tool", "assistant"]);
+        assert_eq!(items[1]["status"], "done");
+        let heard = std::fs::read_to_string(world._directory.path().join("codex-heard")).unwrap();
+        let start = heard.lines().find(|line| line.contains("thread/start"));
+        let start: Value = serde_json::from_str(start.unwrap()).unwrap();
+        assert_eq!(start["params"]["sandbox"], "read-only");
+        assert_eq!(start["params"]["approvalPolicy"], "on-request");
+        assert_eq!(
+            start["params"]["config"]["mcp_servers"]["mail"]["default_tools_approval_mode"],
+            "prompt"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_does_not_work_where_the_phone_cannot_decide() {
+        let owner = phone();
+        let (mut world, folder, _) = with_codex(&owner);
+        std::fs::write(world._directory.path().join("sandbox"), "workspaceWrite").unwrap();
+        let answer = world
+            .asks(
+                &owner,
+                "1",
+                "session.createWithModel",
+                json!({"folder":folder,"provider":codex::PROVIDER,"id":"gpt",
+                    "aiReview":true,"text":"Write it"}),
+            )
+            .await;
+        assert_eq!(answer["error"]["code"], "failed");
+        assert!(world.hub.sessions.is_empty());
+        let heard = std::fs::read_to_string(world._directory.path().join("codex-heard")).unwrap();
+        assert!(!heard.contains("turn/start"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversation_of_codex_continues_unless_the_computer_has_it() {
+        let owner = phone();
+        let (mut world, _, id) = with_codex(&owner);
+        let home = world.hub.catalog.roots.codex.clone();
+        std::fs::write(
+            home.join("session_index.jsonl"),
+            format!("{}\n", json!({"id":id,"thread_name":"Named"})),
+        )
+        .unwrap();
+        let known = sessions(&world.hub.catalog);
+        let known = known.iter().find(|known| known.id == id).unwrap();
+        assert!(known.agent == Some(Agent::Codex) && known.title.as_deref() == Some("Named"));
+        let lock = home.join(format!("thread-writer-locks/{id}.lock"));
+        let lock = std::fs::File::create(lock).unwrap();
+        lock.lock().unwrap();
+        let prompt = json!({"session":id,"text":"More","aiReview":true});
+        let refused = world
+            .asks(&owner, "1", "session.prompt", prompt.clone())
+            .await;
+        assert_eq!(refused["error"]["message"], Agent::Codex.open());
+        let refused = world
+            .asks(&owner, "2", "session.delete", json!({"session":id}))
+            .await;
+        assert_eq!(refused["error"]["code"], "busy");
+        let refused = world
+            .asks(
+                &owner,
+                "3",
+                "session.model",
+                json!({"session":id,"provider":claude::PROVIDER,"id":"x"}),
+            )
+            .await;
+        assert_eq!(refused["error"]["code"], "invalid");
+        lock.unlock().unwrap();
+        let path = world.hub.sessions[&id].path.clone();
+        let deleted = world
+            .asks(&owner, "4", "session.delete", json!({"session":id}))
+            .await;
+        assert!(deleted["error"].is_null(), "{deleted}");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_continues_a_conversation_of_codex() {
+        let owner = phone();
+        let (mut world, _, id) = with_codex(&owner);
+        let prompt = json!({"session":id,"text":"More","aiReview":true});
+        let taken = world.asks(&owner, "1", "session.prompt", prompt).await;
+        assert!(taken["error"].is_null(), "{taken}");
+        let heard = std::fs::read_to_string(world._directory.path().join("codex-heard")).unwrap();
+        let resumed = heard.lines().find(|line| line.contains("thread/resume"));
+        let resumed: Value = serde_json::from_str(resumed.unwrap()).unwrap();
+        assert_eq!(resumed["params"]["threadId"], id.as_str());
+        assert_eq!(resumed["params"]["model"], "gpt");
     }
 }

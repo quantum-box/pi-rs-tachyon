@@ -10,13 +10,13 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
+use crate::agent::{Agent, Stored};
 use crate::approval;
 use crate::bot::Bot;
-use crate::claude::Stored;
 use crate::gate::Gate;
 use crate::models::Choice;
 use crate::repository;
-use crate::transcript::{Call, Transcript, describe};
+use crate::transcript::{Call, PATCH, Transcript, describe};
 
 /// Who advances the session. Never two at once.
 pub(crate) enum Driver {
@@ -52,36 +52,29 @@ pub(crate) struct Live {
     pub used: Instant,
     /// A message was handed over and its run has not been reported yet.
     pub prompted: Option<Instant>,
+    /// A message that the child has not answered yet.
+    pub unanswered: Option<Instant>,
     pub notices: crate::notices::Notices,
     /// Work for a Tachyon Bot: phones read it and change nothing.
     pub bot: Option<Bot>,
     /// How much of a Bot's file was read.
     pub length: u64,
-    /// A conversation of Claude Code instead of pi-rs, and its file so far.
-    pub claude: Option<Stored>,
-    /// Claude Code has it open at the computer.
-    pub in_claude: bool,
+    /// A conversation of another agent than pi-rs, and its file so far.
+    pub agent: Option<Stored>,
+    /// That agent has it open at the computer.
+    pub elsewhere: bool,
 }
 
 impl Live {
-    /// A conversation that Claude Code stored.
-    pub fn load_claude(path: &Path) -> Result<Self> {
-        let (stored, steps) = Stored::open(path)?;
-        let missing = || Error::Session("this conversation has no folder".into());
-        let mut live = Self::new(
-            path.file_stem()
-                .and_then(|id| id.to_str())
-                .ok_or_else(missing)?
-                .to_owned(),
-            path.into(),
-            stored
-                .folder
-                .clone()
-                .filter(|folder| folder.is_absolute())
-                .ok_or_else(missing)?,
-        );
+    /// A conversation that another agent stored.
+    pub fn load_agent(agent: Agent, path: &Path) -> Result<Self> {
+        let (stored, steps) = Stored::open(agent, path)?;
+        let (id, folder) = stored
+            .place(path)
+            .ok_or_else(|| Error::Session("this conversation has no folder".into()))?;
+        let mut live = Self::new(id, path.into(), folder);
         live.transcript = Transcript::from_steps(steps);
-        live.claude = Some(stored);
+        live.agent = Some(stored);
         Ok(live)
     }
 
@@ -98,19 +91,21 @@ impl Live {
             review: Default::default(),
             used: Instant::now(),
             prompted: None,
+            unanswered: None,
             notices: Default::default(),
             bot: None,
             length: 0,
-            claude: None,
-            in_claude: false,
+            agent: None,
+            elsewhere: false,
         }
     }
 
-    /// What decides about this session's tools. Claude Code names its file by
-    /// itself, so there the conversation's own name is used.
+    /// What decides about this session's tools. Other agents name their files by
+    /// themselves, so there the conversation's own name is used.
     pub fn gate(&self, directory: &Path) -> Gate {
-        if self.claude.is_some() {
-            Gate::new(directory, &directory.join("claude").join(&self.id))
+        if let Some(stored) = &self.agent {
+            let kept = directory.join(stored.agent().directory());
+            Gate::new(directory, &kept.join(&self.id))
         } else {
             Gate::new(directory, &self.path)
         }
@@ -141,6 +136,10 @@ impl Live {
             || self
                 .prompted
                 .is_some_and(|since| since.elapsed() < Duration::from_secs(10))
+            // Opening a long conversation on a busy computer takes its time.
+            || self
+                .unanswered
+                .is_some_and(|since| since.elapsed() < Duration::from_secs(120))
     }
 
     pub fn state(&self) -> &'static str {
@@ -168,11 +167,11 @@ impl Live {
                 .and_then(|metadata| metadata.modified())
                 .ok(),
             self.state(),
-            matches!(self.driver, Driver::Terminal(_)) || self.in_claude,
+            matches!(self.driver, Driver::Terminal(_)) || self.elsewhere,
             self.bot.as_ref(),
         );
-        if self.claude.is_some() {
-            summary["agent"] = json!(crate::claude::PROVIDER);
+        if let Some(stored) = &self.agent {
+            summary["agent"] = json!(stored.agent().provider());
         }
         summary
     }
@@ -189,6 +188,17 @@ impl Live {
     }
 
     fn changes_only_a_file(&self, tool: &str, args: &Value) -> bool {
+        if tool == PATCH {
+            // Removing a file is not among the changes allowed for a session.
+            return args.as_object().is_some_and(|args| args.len() == 2)
+                && args["diff"].is_string()
+                && args["paths"].as_array().is_some_and(|paths| {
+                    !paths.is_empty()
+                        && paths.iter().all(|path| {
+                            path.as_str().is_some_and(|path| inside(&self.folder, path))
+                        })
+                });
+        }
         approval::changes_files(tool)
             && args["path"]
                 .as_str()
@@ -701,6 +711,17 @@ mod tests {
         let bash = request("bash", json!({"command":"ls"}));
         assert_eq!(live.ask(json!("d5"), &bash, false), Some(true));
         assert_eq!(live.asked.len(), 2);
+
+        // Several files at once, but nothing beyond changing them.
+        for (args, covered) in [
+            (json!({"paths":["a","b"],"diff":"+x"}), true),
+            (json!({"paths":["a","../b"],"diff":"+x"}), false),
+            (json!({"paths":["a"],"diff":"-x","deleted":["a"]}), false),
+            (json!({"paths":["a"],"diff":"+x","grantRoot":"/"}), false),
+            (json!({"truncated":"too large"}), false),
+        ] {
+            assert_eq!(live.covers(&request(PATCH, args), true), covered);
+        }
     }
 
     #[cfg(unix)]

@@ -71,6 +71,34 @@ pi's environment is not passed on.
 - The list shows the 50 newest conversations, without those that other
   programs started.
 
+## Codex
+
+If Codex is installed on this computer, the phone also lists its conversations
+and offers its models under `codex`. Sign in once on the computer with
+`codex login`. `pi-remote` starts your own, unmodified `codex app-server` and
+never reads or stores its login. Use counts toward your ChatGPT plan, or toward
+whatever you set up in Codex. API keys of OpenAI in pi's environment are not
+passed on.
+
+This is for your own computer and your own account. OpenAI does not permit
+app-server sign-in [for commercial or hosted services](https://learn.chatgpt.com/docs/app-server).
+
+- Choose a `codex` model before the first message of a new conversation. A
+  conversation stays with Codex; within it you can change the model.
+- The modes below apply as they do to pi. Codex runs in its read-only sandbox.
+  A command that only reads runs directly. File changes, commands that need
+  more, and the tools of MCP servers and apps ask.
+- **Commands that you always allowed in Codex** (`~/.codex/rules`) run outside
+  the sandbox without asking on the phone too. Codex offers no way to turn
+  these rules off for one conversation. Remove the ones that are too broad.
+  The same holds for a single MCP tool that you set to run without asking.
+- A conversation that is open in Codex on the computer can be read while it
+  runs. Close it there before you continue it on the phone.
+- Codex's questions with choices, forms of MCP servers and interactive commands
+  are not available from the phone.
+- The list shows the 50 newest conversations, without those that other
+  programs started.
+
 ## Archive or delete a conversation
 
 Press and hold a conversation in the app's Workspace list. Archiving hides it

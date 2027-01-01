@@ -217,13 +217,17 @@ reads its file once a second while a phone has it open, so replies arrive
 whole. `folder_name` is the repository's name. `hello` does not offer its
 folder for a new session.
 
-`agent` is `"claude-code"` for a conversation of Claude Code and missing for
-one of pi-rs. Every method works alike. Its models have the provider
-`claude-code`: `models.forFolder` offers them beside the others while Claude
-Code is signed in, and `models.list` of such a session offers only them.
-Changing between the two within a session is refused with `invalid`.
-`in_terminal` says that Claude Code has it open on the computer. Then a phone
+`agent` is `"claude-code"` for a conversation of Claude Code, `"codex"` for one
+of Codex and missing for one of pi-rs. Every method works alike. Its models have
+the same word as provider: `models.forFolder` offers them beside the others
+while that agent is signed in, and `models.list` of such a session offers only
+them. Changing between agents within a session is refused with `invalid`.
+`in_terminal` says that the agent has it open on the computer. Then a phone
 reads along, a message is refused with `failed`, and deleting with `busy`.
+
+Codex can change several files in one step. The approval and the item then have
+the tool `apply_patch`, with all paths and the whole diff. Access to a host asks
+with the tool `network`.
 
 `session.open` subscribes to one session and answers
 `{"session":Session,"epoch","seq","reset":bool,"items":[Item],"events":[Event],"approvals":[Approval],"model":{"provider","id"}|null,"mode":"auto"|"confirm","aiReview":bool}`.
@@ -379,6 +383,11 @@ only after the person saw what it does.
   to only read ask for permission, whatever the settings allow, and the answer
   comes from the same approval as for pi-rs. Claude Code signs in by itself;
   this process handles no credential.
+- For a conversation of Codex it runs the installed `codex app-server` over
+  standard input and output, with the read-only sandbox, approvals on request
+  and a person as the reviewer. It refuses to work if Codex reports other
+  settings. Command rules that the owner saved in Codex still apply. Codex signs
+  in by itself; this process handles no credential.
 - `remote/asks/` contains a per-session `.confirm` policy (empty for manual,
   `ai` for AI review, `auto` for full auto). Unknown contents fail to manual.
   The default is AI review when the file does not exist. The hub writes
