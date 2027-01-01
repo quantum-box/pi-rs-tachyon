@@ -96,7 +96,9 @@ app-server sign-in [for commercial or hosted services](https://learn.chatgpt.com
   conversation stays with Codex; within it you can change the model.
 - The modes below apply as they do to pi. Codex runs in its read-only sandbox.
   A command that only reads runs directly. File changes, commands that need
-  more, and the tools of MCP servers and apps ask.
+  more, and the tools of MCP servers and apps ask. The model itself requests
+  that approval. A small one may instead report that it could not write; tell it
+  to request approval then.
 - **Commands that you always allowed in Codex** (`~/.codex/rules`) run outside
   the sandbox without asking on the phone too. Codex offers no way to turn
   these rules off for one conversation. Remove the ones that are too broad.
@@ -107,6 +109,37 @@ app-server sign-in [for commercial or hosted services](https://learn.chatgpt.com
   are not available from the phone.
 - The list shows the 50 newest conversations, without those that other
   programs started.
+
+## Antigravity
+
+If the Antigravity CLI is installed on this computer, the phone also lists its
+conversations and offers its models under `antigravity`. Sign in once on the
+computer with `agy login`. `pi-remote` starts your own, unmodified `agy acp`,
+its documented server for editors, and never reads or stores its login. Use
+counts toward your Google plan. API keys of Gemini in pi's environment are not
+passed on. Google permits this
+[through the interfaces of the unmodified program](https://antigravity.google/terms),
+not with its login in another one.
+
+- Choose an `antigravity` model before the first message of a new conversation.
+  A conversation stays with Antigravity; within it you can change the model.
+- The modes below apply as they do to pi. Commands, file changes, MCP tools and
+  workflows ask, also those that you allowed in Antigravity or that one of its
+  subagents wants. Reading inside the folder, its own notes and web searches
+  follow Antigravity's settings. What you forbid there stays forbidden.
+- For that, `pi-remote` adds a folder with a hook, `remote/antigravity-gate` in
+  the agent directory, to conversations that the phone uses. Your own settings
+  are not changed. The conversation keeps the folder when you continue it in a
+  terminal; there the hook decides nothing. If Antigravity does not run the
+  hook, `pi-remote` stops the conversation.
+- A conversation that is open in Antigravity on the computer can be read while
+  it runs. Close it there before you continue it on the phone.
+- Antigravity's questions with choices are not available from the phone; it is
+  told to ask in its reply.
+- Deleting uses `agy conversations clean`. Antigravity leaves its notes and a
+  log of the conversation under `~/.gemini/antigravity-cli/brain`.
+- The list shows the 50 newest conversations of the CLI. Those of the
+  Antigravity app and IDE are kept elsewhere and do not appear.
 
 ## Archive or delete a conversation
 

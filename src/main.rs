@@ -8,6 +8,8 @@ mod account;
 #[cfg(unix)]
 mod agent;
 #[cfg(unix)]
+mod antigravity;
+#[cfg(unix)]
 mod approval;
 #[cfg(unix)]
 mod ask;
@@ -44,6 +46,8 @@ mod relay;
 mod repository;
 #[cfg(unix)]
 mod review;
+#[cfg(unix)]
+mod rpc;
 #[cfg(unix)]
 mod service;
 #[cfg(unix)]

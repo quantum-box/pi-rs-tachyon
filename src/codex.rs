@@ -18,23 +18,21 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use pi_rs_core::{Event, Invocation, Outcome, Result, ToolCall};
+use pi_rs_core::{Event, Outcome, Result};
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
 
-use crate::agent::Peek;
+use crate::agent::{Peek, finished, notice, planned, question, record, response, short};
 use crate::claude::Step;
-use crate::hub::DIALOG_TITLE;
 use crate::models::Choice;
+use crate::rpc::{Process, refusal};
 use crate::session::{NEVER_STARTED, Start};
 use crate::transcript::{DENIED, PATCH, first_line};
 
 /// The provider that the phone is shown for Codex's models.
 pub(crate) const PROVIDER: &str = "codex";
-/// The phone gets the arguments up to this size, or none of them.
-const MAX_ARGUMENT_BYTES: usize = 256 * 1024;
 /// The first message follows long instructions.
 const HEAD: u64 = 512 * 1024;
 const TAIL: u64 = 128 * 1024;
@@ -85,67 +83,11 @@ fn command(program: &Path) -> Command {
     command
 }
 
-/// A running app server, before a conversation uses it.
-struct Process {
-    input: UnboundedSender<Value>,
-    heard: UnboundedReceiver<Option<Value>>,
-    requests: u64,
-    /// Why it ended, when it never answered.
-    reason: Option<String>,
+fn launch(program: &Path, folder: &Path) -> Result<Process> {
+    Process::start("Codex", false, command(program), folder)
 }
 
 impl Process {
-    fn start(program: &Path, folder: &Path) -> Result<Self> {
-        let (sender, heard) = mpsc::unbounded_channel();
-        let answers = |value: &Value| !value["result"].is_null();
-        let input = crate::session::run(command(program), folder, answers, move |value| {
-            let _ = sender.send(value);
-        })?;
-        Ok(Self {
-            input,
-            heard,
-            requests: 0,
-            reason: None,
-        })
-    }
-
-    fn send(&mut self, method: &str, params: Value) -> u64 {
-        self.requests += 1;
-        let _ = self
-            .input
-            .send(json!({"id":self.requests,"method":method,"params":params}));
-        self.requests
-    }
-
-    /// Ask, and wait for the answer. Only before a conversation runs: what else
-    /// it says meanwhile is of no interest.
-    async fn call(&mut self, method: &str, params: Value) -> std::result::Result<Value, String> {
-        let id = self.send(method, params);
-        loop {
-            match self.heard.recv().await.flatten() {
-                None => {
-                    let reason = self.reason.take().filter(|reason| !reason.is_empty());
-                    return Err(reason.unwrap_or_else(|| "Codex stopped".into()));
-                }
-                Some(value) if value["type"] == NEVER_STARTED => {
-                    self.reason = value["reason"].as_str().map(str::to_owned);
-                }
-                Some(value) if value["method"].is_string() => {
-                    if !value["id"].is_null() {
-                        let _ = self.input.send(refusal(&value["id"]));
-                    }
-                }
-                Some(mut value) if value["id"] == id => {
-                    return match value["error"]["message"].as_str() {
-                        Some(error) => Err(error.to_owned()),
-                        None => Ok(value["result"].take()),
-                    };
-                }
-                Some(_) => {}
-            }
-        }
-    }
-
     async fn greet(&mut self) -> std::result::Result<(), String> {
         self.call(
             "initialize",
@@ -154,7 +96,7 @@ impl Process {
             }}),
         )
         .await?;
-        let _ = self.input.send(json!({"method":"initialized"}));
+        self.tell(json!({"method":"initialized"}));
         Ok(())
     }
 
@@ -204,15 +146,6 @@ impl Process {
             model: text(&started["model"]).unwrap_or_default(),
             folder: folder.into(),
         })
-    }
-
-    /// Nothing more to ask: let it finish, and wait until it has.
-    async fn end(self) {
-        let Self {
-            input, mut heard, ..
-        } = self;
-        drop(input);
-        while heard.recv().await.flatten().is_some() {}
     }
 }
 
@@ -295,7 +228,7 @@ pub(crate) async fn begin(
     folder: &Path,
     model: Option<&Choice>,
 ) -> std::result::Result<Begun, String> {
-    let process = Process::start(program, folder).map_err(|error| error.to_string())?;
+    let process = launch(program, folder).map_err(|error| error.to_string())?;
     ready(process, folder, None, model.map(|model| model.id.as_str())).await
 }
 
@@ -308,7 +241,7 @@ pub(crate) fn resume(
     lines: impl Fn(Option<Value>) + Send + Sync + 'static,
 ) -> Result<UnboundedSender<Value>> {
     let (Start::Resume(model) | Start::New(model)) = start;
-    let process = Process::start(program, folder)?;
+    let process = launch(program, folder)?;
     let (sender, commands) = mpsc::unbounded_channel();
     let (id, folder) = (id.to_owned(), folder.to_owned());
     let model = model.map(|model| model.id.clone());
@@ -337,7 +270,7 @@ async fn drive(
     loop {
         let mut out = Out::default();
         tokio::select! {
-            value = process.heard.recv() => match value.flatten() {
+            value = process.hear() => match value {
                 Some(value) => worker.heard(&value, &mut out),
                 None => break,
             },
@@ -351,7 +284,7 @@ async fn drive(
             },
         }
         for message in out.codex {
-            let _ = process.input.send(message);
+            process.tell(message);
         }
         for event in out.hub {
             lines(Some(event));
@@ -403,23 +336,6 @@ struct Worker {
     changes: HashMap<String, Value>,
     /// Questions that wait for the person.
     dialogs: HashMap<String, (Value, Form)>,
-}
-
-fn record(event: &Event) -> Value {
-    // The hub gives the record its place in the conversation.
-    json!({"type":"record","record":{"version":1,"id":0,"parent":null,"event":event}})
-}
-
-fn response(id: &Value, data: Value) -> Value {
-    json!({"type":"response","id":id,"success":true,"data":data})
-}
-
-fn refusal(id: &Value) -> Value {
-    json!({"id":id,"error":{"code":-32601,"message":"not supported"}})
-}
-
-fn notice(text: &str) -> Value {
-    json!({"type":"extension_ui_request","id":"notice","method":"notify","message":text})
 }
 
 fn dialog(id: &Value) -> String {
@@ -741,19 +657,9 @@ impl Worker {
             }
             _ => return out.codex.push(refusal(id)),
         };
-        let args = if args.to_string().len() > MAX_ARGUMENT_BYTES {
-            json!({"truncated":"arguments are too large to display"})
-        } else {
-            args
-        };
         let own = dialog(id);
         self.dialogs.insert(own.clone(), (id.clone(), form));
-        out.hub.push(json!({
-            "type":"extension_ui_request","id":own,"method":"confirm","title":DIALOG_TITLE,
-            "message":json!({
-                "operationId":params["itemId"],"toolName":name,"args":args
-            }).to_string()
-        }));
+        out.hub.push(question(&own, &params["itemId"], &name, args));
     }
 
     /// Everything that an approval of this command allows.
@@ -799,30 +705,6 @@ fn failure(error: &Value) -> String {
         return format!("{text}\n{LOGIN}");
     }
     text.to_owned()
-}
-
-fn planned(operation_id: Uuid, id: &str, name: &str, args: &Value) -> Event {
-    Event::Assistant {
-        content: String::new(),
-        request_id: None,
-        invocations: vec![Invocation {
-            operation_id,
-            call: ToolCall {
-                id: id.into(),
-                name: name.into(),
-                arguments: args.to_string(),
-            },
-        }],
-        usage: None,
-    }
-}
-
-fn finished(operation_id: Uuid, outcome: Outcome) -> Event {
-    Event::ToolFinished {
-        operation_id,
-        outcome,
-        states: Default::default(),
-    }
 }
 
 /// The command that a shell was started for: `/bin/zsh -lc 'ls -l'`. Anything
@@ -976,17 +858,6 @@ fn change(changes: &Value, folder: &Path) -> (String, Value) {
         }
     }
     combined(changes, folder)
-}
-
-/// The path as the folder sees it.
-fn short(path: &str, folder: &Path) -> String {
-    Path::new(path)
-        .strip_prefix(folder)
-        .ok()
-        .and_then(Path::to_str)
-        .filter(|inner| !inner.is_empty())
-        .unwrap_or(path)
-        .to_owned()
 }
 
 /// Any number of changes as one call.
@@ -1608,7 +1479,7 @@ pub(crate) fn delete(program: &Path, id: &str) -> std::io::Result<()> {
 
 /// The models of the signed-in account. Nothing is sent to a model.
 pub(crate) async fn models(program: &Path, home: &Path) -> Option<Vec<Value>> {
-    let mut process = Process::start(program, home).ok()?;
+    let mut process = launch(program, home).ok()?;
     let rows = tokio::time::timeout(Duration::from_secs(20), catalog(&mut process)).await;
     drop(process);
     rows.ok()?.ok()?
@@ -1644,6 +1515,7 @@ fn rows(models: &Value) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hub::DIALOG_TITLE;
     use crate::transcript::Transcript;
 
     const ID: &str = "01a2d130-add4-7fc1-b701-50e6ceb5a43c";

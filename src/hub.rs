@@ -85,7 +85,7 @@ type Begun = (
     FirstMessage,
     Value,
     PathBuf,
-    std::result::Result<codex::Begun, String>,
+    std::result::Result<agent::Begun, String>,
 );
 
 enum Phone {
@@ -2000,15 +2000,17 @@ impl Hub {
             .model
             .as_ref()
             .and_then(|model| Agent::of(&model.provider));
-        if agent == Some(Agent::Codex) {
+        if let Some(agent @ (Agent::Codex | Agent::Antigravity)) = agent {
             // It names the conversation itself, so that comes first.
-            let program = match self.programs.path(Agent::Codex) {
+            let program = match self.programs.path(agent) {
                 Ok(program) => program.to_owned(),
                 Err(error) => return Some(Err(("failed", error.to_string()))),
             };
             let (inputs, params) = (self.inputs.clone(), params.clone());
+            let roots = self.catalog.roots.clone();
             tokio::spawn(async move {
-                let begun = codex::begin(&program, &folder, first.model.as_ref()).await;
+                let model = first.model.as_ref();
+                let begun = roots.begin(agent, &program, &folder, model).await;
                 let _ = inputs.send(Input::Begun(Box::new((first, params, folder, begun))));
             });
             return None;
@@ -2023,13 +2025,13 @@ impl Hub {
         None
     }
 
-    /// Codex told how it names the new conversation, or why it cannot start.
+    /// An agent told how it names the new conversation, or why it cannot start.
     fn begun(
         &mut self,
         first: FirstMessage,
         params: &Value,
         folder: PathBuf,
-        begun: std::result::Result<codex::Begun, String>,
+        begun: std::result::Result<agent::Begun, String>,
     ) {
         let known = |host: &Host| host.client(&first.phone).is_some();
         if !self.host.as_ref().is_some_and(known) {
@@ -2037,9 +2039,9 @@ impl Hub {
         }
         match begun {
             Ok(begun) => {
-                let session = begun.id().to_owned();
+                let (session, agent) = (begun.id().to_owned(), begun.agent());
                 let sender = begun.drive(self.lines(&session));
-                self.created(session, folder, params, sender, Some(Agent::Codex), first);
+                self.created(session, folder, params, sender, Some(agent), first);
             }
             Err(reason) => {
                 let (phone, id) = (first.phone, first.id);
@@ -2289,6 +2291,13 @@ impl Hub {
                 let program = program.map_err(|error| ("failed", error.to_string()))?;
                 tokio::task::block_in_place(|| codex::delete(program, session))
             }
+            Some(Agent::Antigravity) => {
+                drop(file);
+                let program = self.programs.path(Agent::Antigravity);
+                let program = program.map_err(|error| ("failed", error.to_string()))?;
+                let home = &self.catalog.roots.antigravity;
+                tokio::task::block_in_place(|| home.delete(program, session))
+            }
         };
         removed.map_err(|error| ("failed", error.to_string()))?;
         gate.forget();
@@ -2474,15 +2483,17 @@ impl Hub {
         let (inputs, phone, id) = (self.inputs.clone(), phone.to_owned(), id.clone());
         let (pi, directory) = (self.pi.clone(), self.directory.clone());
         tokio::spawn(async move {
-            let (general, account, claude, codex) = tokio::join!(
+            let (general, account, claude, codex, antigravity) = tokio::join!(
                 models::for_folder(&pi, &folder),
                 models::chatgpt(&pi, &directory),
                 programs.models(Agent::Claude, &directory),
-                programs.models(Agent::Codex, &directory)
+                programs.models(Agent::Codex, &directory),
+                programs.models(Agent::Antigravity, &directory)
             );
             let mut result = models::combined(general, account);
             if let Some(rows) = result["models"].as_array_mut() {
-                rows.extend(claude.into_iter().chain(codex).flatten());
+                let agents = [claude, codex, antigravity];
+                rows.extend(agents.into_iter().flatten().flatten());
             }
             if let Some((provider, model)) = current {
                 result["current"] = json!({"provider":provider,"id":model});
@@ -3492,7 +3503,7 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
         .collect();
     files.sort_by(|left, right| right.cmp(left));
     files.truncate(200);
-    for agent in [Agent::Claude, Agent::Codex] {
+    for agent in Agent::ALL {
         let mut others: Vec<_> = catalog
             .roots
             .files(agent)
@@ -3505,7 +3516,8 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
     }
     files.sort_by(|left, right| right.cmp(left));
     let (bots, roots, remote) = (&catalog.bots, &catalog.roots, store::directory());
-    let names = codex::names(&roots.codex);
+    let mut names = codex::names(&roots.codex);
+    names.extend(roots.antigravity.names());
     let mut catalog = catalog
         .read
         .lock()
@@ -3521,6 +3533,7 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
                 let peek = match agent {
                     Agent::Claude => crate::claude::peek(path),
                     Agent::Codex => codex::peek(path),
+                    Agent::Antigravity => roots.antigravity.peek(path),
                 };
                 peek.map(|peek: agent::Peek| Known {
                     modified: *modified,
@@ -3572,7 +3585,7 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
         // A session nobody wrote in is not worth showing.
         .filter(|known| known.title.is_some())
         .map(|mut known| {
-            if known.agent == Some(Agent::Codex)
+            if matches!(known.agent, Some(Agent::Codex | Agent::Antigravity))
                 && let Some(name) = names.get(&known.id)
             {
                 known.title = Some(name.clone());
@@ -6018,6 +6031,19 @@ done
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a signed-in Codex"]
     async fn real_codex_works_for_a_phone() {
+        works_for_a_phone(Agent::Codex, "luna", "Use apply_patch to create").await;
+    }
+
+    /// Uses the owner's Antigravity plan for a few very short turns.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a signed-in Antigravity"]
+    async fn real_antigravity_works_for_a_phone() {
+        works_for_a_phone(Agent::Antigravity, "low", "Use write_file to create").await;
+    }
+
+    /// Everything that a phone does with an agent that names its conversations.
+    /// `small` is part of the name of a model that is enough for it.
+    async fn works_for_a_phone(agent: Agent, small: &str, create: &str) {
         /// Allow what it asks until the turn is over.
         async fn allow(
             world: &mut World,
@@ -6058,9 +6084,10 @@ done
         let base = world._directory.path().canonicalize().unwrap();
         let folder = base.join("work");
         std::fs::create_dir(&folder).unwrap();
-        let program = codex::program().unwrap();
-        world.hub.programs.codex = Some(program.clone());
-        world.hub.catalog.roots.codex = codex::root();
+        let programs = Programs::installed();
+        world.hub.programs = programs.clone();
+        world.hub.catalog.roots = agent::Roots::usual();
+        world.hub.catalog.roots.antigravity.gate = base.join("gate");
         // The phone only offers folders with a conversation. This one is not
         // among the owner's.
         let projects = base.join("claude/projects/-work");
@@ -6075,11 +6102,11 @@ done
         )
         .unwrap();
         world.hub.catalog.roots.claude = base.join("claude");
-        let rows = codex::models(&program, &folder).await.unwrap();
+        let rows = programs.models(agent, &folder).await.unwrap();
         eprintln!("{rows:?}");
         let model = rows
             .iter()
-            .find(|row| row["id"].as_str().unwrap().contains("mini"))
+            .find(|row| row["id"].as_str().unwrap().contains(small))
             .unwrap_or(&rows[0])["id"]
             .clone();
 
@@ -6089,9 +6116,9 @@ done
                 "1",
                 "session.createWithModel",
                 json!({
-                    "folder":folder,"provider":codex::PROVIDER,"id":model,"aiReview":true,
+                    "folder":folder,"provider":agent.provider(),"id":model,"aiReview":true,
                     "mode":"confirm",
-                    "text":"Use apply_patch to create a.txt with the text hello. Then say done."
+                    "text":format!("{create} a.txt with the text hello. Then say done.")
                 }),
             )
             .await;
@@ -6101,17 +6128,25 @@ done
             .until("approval", |hub| !hub.sessions[&session].asked.is_empty())
             .await;
         assert!(!folder.join("a.txt").exists());
+        // Another program would see that this conversation is in use.
+        let roots = world.hub.catalog.roots.clone();
+        assert!(roots.open().has(agent, &session));
         let allowed = allow(&mut world, &owner, &session, "a").await;
         assert!(allowed.iter().any(|shown| shown["diff"].is_string()));
         assert!(folder.join("a.txt").exists());
 
+        // A small model may take the refusal of Codex's sandbox for an answer.
+        let hint = match agent {
+            Agent::Codex => ", and request approval, because the sandbox is read-only",
+            _ => "",
+        };
         world
             .asks(
                 &owner,
                 "2",
                 "session.prompt",
                 json!({"session":session,"aiReview":true,
-                    "text":"Run this shell command: touch b.txt"}),
+                    "text":format!("Run this shell command{hint}: touch b.txt")}),
             )
             .await;
         assert!(!allow(&mut world, &owner, &session, "b").await.is_empty());
@@ -6127,6 +6162,7 @@ done
                 matches!(hub.sessions[&session].driver, Driver::None)
             })
             .await;
+        assert!(!roots.open().has(agent, &session));
         let path = world.hub.sessions[&session].path.clone();
         assert!(path.is_file());
         let kinds = |items: &[Value]| {
@@ -6141,7 +6177,7 @@ done
                 })
                 .collect::<Vec<_>>()
         };
-        let stored = Live::load_agent(Agent::Codex, &path).unwrap();
+        let stored = Live::load_agent(agent, &path).unwrap();
         assert_eq!(kinds(&stored.transcript.snapshot()), kinds(&shown));
         world.hub.sessions.get_mut(&session).unwrap().used = Instant::now();
         world
@@ -6187,7 +6223,187 @@ done
             .asks(&owner, "6", "session.delete", json!({"session":session}))
             .await;
         assert!(answer["error"].is_null(), "{answer}");
-        assert!(!path.exists());
+        assert!(world.hub.catalog.roots.locate(agent, &session).is_none());
+    }
+
+    /// An Antigravity that answers without a model: it runs one command.
+    const FAKE_AGY: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+echo "$*" >> "$here/agy-args"
+case "$1" in
+  conversations) rm "$here/agy-home/conversations/$4.db"; exit;;
+  models) printf 'Fetching available models...\ngemini-x   Gemini X\n'; exit;;
+esac
+session=00000000-0000-4000-8000-000000000002
+answer() { printf '%s\n' '{"jsonrpc":"2.0","id":'"$id"',"result":'"$1"'}'; }
+update() { printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"'$session'","update":'"$1"'}}'; }
+call='"name":"run_command","args":{"CommandLine":"touch x","WaitMsBeforeAsync":500,"toolSummary":"T"}'
+hook() { printf '%s\n' '{"hookEventName":"'$1'","toolCall":{"id":"c",'"$call"'}}' | "$(cat "$here/hook")" antigravity-hook; }
+while read -r line; do
+  printf '%s\n' "$line" >> "$here/agy-heard"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\),"method".*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) answer '{"protocolVersion":1}';;
+    *'"method":"session/new"'*) answer '{"sessionId":"'$session'","models":{"currentModelId":"gemini-x"}}';;
+    *'"method":"session/resume"'*)
+      session=$(printf '%s\n' "$line" | sed 's/.*"sessionId":"\([^"]*\)".*/\1/')
+      answer '{"models":{"currentModelId":"gemini-x"}}';;
+    *'"method":"session/prompt"'*)
+      [ -e "$here/unguarded" ] || hook PreInvocation > /dev/null
+      update '{"sessionUpdate":"tool_call","toolCallId":"c",'"$call"',"status":"in_progress"}'
+      [ -e "$here/unguarded" ] && continue
+      case "$(hook PreToolUse)" in
+        *auto_approve*) touch x
+          update '{"sessionUpdate":"tool_call_update","toolCallId":"c",'"$call"',"status":"completed","rawOutput":{"output":"Command exited with code 0.\n\nNo output from the command.","exit_code":0}}';;
+        *) update '{"sessionUpdate":"tool_call_update","toolCallId":"c",'"$call"',"status":"failed","rawOutput":"denied"}';;
+      esac
+      update '{"sessionUpdate":"agent_message_chunk","messageId":"s","content":{"type":"text","text":"Done"}}'
+      answer '{"stopReason":"end_turn"}';;
+    *) [ -z "$id" ] || answer '{}';;
+  esac
+done
+"#;
+
+    /// A hub with that program and one stored conversation.
+    fn with_agy(owner: &TestPhone) -> (World, PathBuf, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut world = World::new(&[owner]);
+        assert!(world.join(1, owner));
+        let base = world._directory.path().canonicalize().unwrap();
+        let program = base.join("agy");
+        std::fs::write(&program, FAKE_AGY).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let own = crate::antigravity::own().unwrap();
+        std::fs::write(base.join("hook"), own.to_str().unwrap()).unwrap();
+        let folder = base.join("work");
+        std::fs::create_dir(&folder).unwrap();
+        let (home, id) = crate::antigravity::tests::stored(
+            &base,
+            &folder,
+            &[
+                json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT",
+                "content":"<USER_REQUEST>\nEarlier\n</USER_REQUEST>"}),
+            ],
+        );
+        std::fs::create_dir_all(&world.hub.directory).unwrap();
+        world.hub.programs.antigravity = Some(program);
+        world.hub.catalog.roots.antigravity = home;
+        (world, folder, id)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_starts_antigravity_and_allows_what_it_does() {
+        let owner = phone();
+        let (mut world, folder, _) = with_agy(&owner);
+        let create = json!({"folder":folder,"provider":"antigravity","id":"gemini-y",
+            "aiReview":true,"mode":"confirm","text":"Do it"});
+        let answer = world
+            .asks(&owner, "1", "session.createWithModel", create)
+            .await;
+        let session = answer["result"]["session"].as_str().unwrap().to_owned();
+        assert_eq!(session, "00000000-0000-4000-8000-000000000002");
+        for (id, decision, status) in [("2", "allow_once", "done"), ("3", "deny", "denied")] {
+            world
+                .until("approval", |hub| !hub.sessions[&session].asked.is_empty())
+                .await;
+            let asked = world.hub.sessions[&session].asked.values().next().unwrap();
+            let asked = asked.shown.clone();
+            assert_eq!(asked["title"], "touch x");
+            assert_eq!(asked["can_allow_session"], false);
+            assert_eq!(folder.join("x").exists(), id == "3");
+            let params = json!({"session":session,"approval":asked["id"],
+                "decision":decision,"verified":true});
+            let answer = world.asks(&owner, id, "approval.answer", params).await;
+            assert!(answer["error"].is_null(), "{answer}");
+            world
+                .until("the end", |hub| !hub.sessions[&session].busy())
+                .await;
+            let items = world.hub.sessions[&session].transcript.snapshot();
+            let (_, turn) = items.split_at(items.len() - 3);
+            let kinds: Vec<_> = turn.iter().map(|item| item["kind"].clone()).collect();
+            assert_eq!(kinds, ["user", "tool", "assistant"]);
+            assert_eq!(turn[1]["status"], status, "{turn:?}");
+            if id == "2" {
+                let more = json!({"session":session,"aiReview":true,"text":"Again"});
+                world.asks(&owner, "m", "session.prompt", more).await;
+            }
+        }
+        let live = &world.hub.sessions[&session];
+        assert_eq!(live.summary()["agent"], "antigravity");
+        let heard = std::fs::read_to_string(world._directory.path().join("agy-heard")).unwrap();
+        let heard: Vec<Value> = heard
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let said = |method: &str| {
+            let line = heard.iter().find(|line| line["method"] == method);
+            line.unwrap()["params"].clone()
+        };
+        let gate = &world.hub.catalog.roots.antigravity.gate;
+        assert_eq!(said("session/new")["additionalDirectories"], json!([gate]));
+        assert!(gate.join(".agents/hooks.json").is_file());
+        assert_eq!(said("session/set_mode")["modeId"], "default");
+        assert_eq!(said("session/set_model")["modelId"], "gemini-y");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn antigravity_does_not_work_past_the_phone() {
+        let owner = phone();
+        let (mut world, folder, _) = with_agy(&owner);
+        std::fs::write(world._directory.path().join("unguarded"), "").unwrap();
+        let create = json!({"folder":folder,"provider":"antigravity","id":"gemini-x",
+            "aiReview":true,"text":"Do it"});
+        let answer = world
+            .asks(&owner, "1", "session.createWithModel", create)
+            .await;
+        let session = answer["result"]["session"].as_str().unwrap().to_owned();
+        world
+            .until("the end of the process", |hub| {
+                matches!(hub.sessions[&session].driver, Driver::None)
+            })
+            .await;
+        let items = world.hub.sessions[&session].transcript.snapshot();
+        assert!(items.iter().any(|item| {
+            item["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("did not ask"))
+        }));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversation_of_antigravity_continues_and_is_deleted() {
+        let owner = phone();
+        let (mut world, _, id) = with_agy(&owner);
+        let known = sessions(&world.hub.catalog);
+        let known = known.iter().find(|known| known.id == id).unwrap();
+        assert_eq!(known.agent, Some(Agent::Antigravity));
+        assert_eq!(known.title.as_deref(), Some("Earlier"));
+        let prompt = json!({"session":id,"text":"More","aiReview":true});
+        let answer = world.asks(&owner, "1", "session.prompt", prompt).await;
+        assert!(answer["error"].is_null(), "{answer}");
+        world
+            .until("approval", |hub| !hub.sessions[&id].asked.is_empty())
+            .await;
+        let asked = world.hub.sessions[&id].asked.values().next().unwrap();
+        let params = json!({"session":id,"approval":asked.shown["id"],
+            "decision":"deny","verified":true});
+        world.asks(&owner, "2", "approval.answer", params).await;
+        world
+            .until("the end of the process", |hub| {
+                matches!(hub.sessions[&id].driver, Driver::None)
+            })
+            .await;
+        let answer = world
+            .asks(&owner, "3", "session.delete", json!({"session":id}))
+            .await;
+        assert!(answer["error"].is_null(), "{answer}");
+        assert!(
+            !sessions(&world.hub.catalog)
+                .iter()
+                .any(|known| known.id == id)
+        );
+        let asked = std::fs::read_to_string(world._directory.path().join("agy-args")).unwrap();
+        assert!(asked.contains(&format!("conversations clean --yes {id}")));
     }
 
     /// A Codex that answers without a model: it asks before it writes.
