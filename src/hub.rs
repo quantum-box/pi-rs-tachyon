@@ -5932,7 +5932,7 @@ done
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a signed-in Codex"]
     async fn real_codex_works_for_a_phone() {
-        works_for_a_phone(Agent::Codex, "mini", "Use apply_patch to create").await;
+        works_for_a_phone(Agent::Codex, "luna", "Use apply_patch to create").await;
     }
 
     /// Uses the owner's Antigravity plan for a few very short turns.
