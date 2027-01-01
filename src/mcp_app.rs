@@ -40,7 +40,12 @@ impl App {
         let server = named["server"].as_str()?;
         let mut result = data.clone();
         // pi's own note beside the server's result.
-        result.as_object_mut()?.shift_remove("piRsLinkSource");
+        let fields = result.as_object_mut()?;
+        fields.shift_remove("piRsLinkSource");
+        // What the server wrote for the page alone.
+        if let Some(meta) = named.get("resultMeta") {
+            fields.insert("_meta".to_owned(), meta.clone());
+        }
         (uri.starts_with("ui://")
             && valid_server(server)
             && result.to_string().len() + arguments.to_string().len() <= KEPT_LIMIT)
@@ -145,7 +150,8 @@ pub(crate) mod tests {
     pub(crate) fn outcome() -> Outcome {
         named(
             json!({"content":[{"type":"text","text":"3 left"}],"piRsLinkSource":["stock","show"]}),
-            json!({"piRsMcpApp":{"server":"stock","tool":"show","resourceUri":"ui://stock/view"}}),
+            json!({"piRsMcpApp":{"server":"stock","tool":"show","resourceUri":"ui://stock/view",
+                "resultMeta":{"rows":[1]}}}),
         )
     }
 
@@ -155,7 +161,7 @@ pub(crate) mod tests {
         assert_eq!(app.server, "stock");
         assert_eq!(
             app.result,
-            json!({"content":[{"type":"text","text":"3 left"}]})
+            json!({"content":[{"type":"text","text":"3 left"}],"_meta":{"rows":[1]}})
         );
         let page = |server: &str, uri: &str, data: Value| {
             let details = json!({"piRsMcpApp":{"server":server,"resourceUri":uri}});
