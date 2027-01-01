@@ -196,7 +196,7 @@ resumes with the verified provider and model and checks the worker's state.
 It does not send the prompt if the account is missing or the selected
 provider or model changed. Keep the draft on the phone for the user to retry.
 
-`Session` is `{"id","title","folder","folder_name","updated_at":ms,"state":"idle"|"running"|"waiting","in_terminal":bool,"repository"?,"bot"?}`.
+`Session` is `{"id","title","folder","folder_name","updated_at":ms,"state":"idle"|"running"|"waiting","in_terminal":bool,"repository"?,"bot"?,"agent"?}`.
 
 `repository` lets a phone put the work on one repository together, whichever
 folder or computer it runs in. It is `owner/name` on GitHub and `host/path`
@@ -216,6 +216,14 @@ continue, stop, change or delete it is refused with `invalid`. Only the worker c
 reads its file once a second while a phone has it open, so replies arrive
 whole. `folder_name` is the repository's name. `hello` does not offer its
 folder for a new session.
+
+`agent` is `"claude-code"` for a conversation of Claude Code and missing for
+one of pi-rs. Every method works alike. Its models have the provider
+`claude-code`: `models.forFolder` offers them beside the others while Claude
+Code is signed in, and `models.list` of such a session offers only them.
+Changing between the two within a session is refused with `invalid`.
+`in_terminal` says that Claude Code has it open on the computer. Then a phone
+reads along, a message is refused with `failed`, and deleting with `busy`.
 
 `session.open` subscribes to one session and answers
 `{"session":Session,"epoch","seq","reset":bool,"items":[Item],"events":[Event],"approvals":[Approval],"model":{"provider","id"}|null,"mode":"auto"|"confirm","aiReview":bool}`.
@@ -366,6 +374,11 @@ only after the person saw what it does.
   `pi --mode rpc --acp-permissions`. It ends 10 seconds after its last use, or
   at once when a terminal wants the session. While it works, the session file
   is locked and the terminal cannot open it.
+- For a conversation of Claude Code it runs the installed `claude -p` with
+  streaming JSON in both directions. A hook makes every tool that is not known
+  to only read ask for permission, whatever the settings allow, and the answer
+  comes from the same approval as for pi-rs. Claude Code signs in by itself;
+  this process handles no credential.
 - `remote/asks/` contains a per-session `.confirm` policy (empty for manual,
   `ai` for AI review, `auto` for full auto). Unknown contents fail to manual.
   The default is AI review when the file does not exist. The hub writes

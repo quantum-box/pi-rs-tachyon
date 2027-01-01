@@ -17,6 +17,7 @@ use crate::account::Account;
 use crate::approval::{self, Decision};
 use crate::bot::{self, Bot};
 use crate::cipher::{Channel, Handshake};
+use crate::claude;
 use crate::gate::{Gate, Mode};
 use crate::jobs::{self, Jobs};
 use crate::models::{self, Choice};
@@ -26,15 +27,17 @@ use crate::relay::{Ended, Heard, Said};
 use crate::review::{self, Scope, Verdict};
 use crate::session::{self, Driver, Live, NEVER_STARTED, Start, spawn};
 use crate::store::{self, Host};
-use crate::transcript::{Applied, Transcript};
+use crate::transcript::Applied;
 use crate::workspace::{self, Workspace};
 
 const FLUSH: Duration = Duration::from_millis(100);
 /// How the child's own permission gate (`--acp-permissions`) titles a question.
-const DIALOG_TITLE: &str = "pi-rs:acp-permission";
+pub(crate) const DIALOG_TITLE: &str = "pi-rs:acp-permission";
 const PAIRING_LIFETIME: Duration = Duration::from_secs(5 * 60);
 /// A finished child keeps the session file; let go of it soon.
 const IDLE_CHILD: Duration = Duration::from_secs(10);
+/// A busy computer can take a while to start one.
+const STARTING_CHILD: Duration = Duration::from_secs(120);
 const UNUSED_SESSION: Duration = Duration::from_secs(30 * 60);
 const REMEMBERED: usize = 512;
 const TEXT_LIMIT: usize = 256 * 1024;
@@ -42,6 +45,13 @@ const TEXT_LIMIT: usize = 256 * 1024;
 const TERMINALS_ARRIVE: Duration = Duration::from_secs(6);
 const MOST_SHAKING: usize = 8;
 const SHAKING_LIFETIME: Duration = Duration::from_secs(10);
+
+/// Phones show the text of `failed` as it is.
+const CLAUDE_LOGIN: &str = "コンピュータで Claude Code にログインしてください: claude auth login";
+const CLAUDE_OPEN: &str =
+    "この会話はコンピュータの Claude Code で開いています。そちらを閉じてから送ってください。";
+/// Claude Code is used a lot more than a phone can list. Leave room for pi.
+const MOST_CLAUDE: usize = 50;
 
 type Local = mpsc::UnboundedSender<Value>;
 type Answer = std::result::Result<Value, (&'static str, String)>;
@@ -146,6 +156,8 @@ struct Known {
     title: Option<String>,
     folder: PathBuf,
     bot: Option<Bot>,
+    /// A conversation of Claude Code.
+    claude: bool,
 }
 
 /// What the stored sessions were when they were last read.
@@ -154,6 +166,8 @@ struct Catalog {
     read: Arc<Mutex<HashMap<PathBuf, Option<Known>>>>,
     /// Where the worker for Bots keeps its conversations.
     bots: PathBuf,
+    /// Where Claude Code keeps its own; empty without it.
+    claude: PathBuf,
 }
 
 struct Hub {
@@ -175,6 +189,7 @@ struct Hub {
     announced: HashMap<String, (String, String)>,
     /// The pi-rs of the last terminal; it also runs sessions for the phone.
     pi: PathBuf,
+    claude: Option<PathBuf>,
     /// Do not release the first message until pi confirms the chosen model.
     starting: HashMap<String, FirstMessage>,
     later: HashMap<String, Vec<Later>>,
@@ -250,6 +265,7 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
         sessions: HashMap::new(),
         announced: HashMap::new(),
         pi: beside(std::env::current_exe().ok().as_deref()),
+        claude: claude::program(),
         starting: HashMap::new(),
         later: HashMap::new(),
         waits_for_terminals: Instant::now(),
@@ -258,6 +274,7 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
         pairing_ended: None,
         catalog: Catalog {
             bots: bot::root(),
+            claude: claude::root(),
             ..Catalog::default()
         },
         bots: Default::default(),
@@ -754,7 +771,7 @@ impl Hub {
                         && let Some(text) = steer
                         && let Some(live) = self.sessions.get(&session)
                     {
-                        let _ = Gate::new(&self.directory, &live.path).not_a_steer(&text);
+                        let _ = live.gate(&self.directory).not_a_steer(&text);
                     }
                     let answer = match value["error"].as_str() {
                         Some(error) => Err(("failed", error.to_owned())),
@@ -866,7 +883,7 @@ impl Hub {
         let request = value["request"].to_string();
         let live = self.hook_session(value);
         let allowed = live.is_some_and(|live| {
-            let mode = Gate::new(&self.directory, &live.path).mode();
+            let mode = live.gate(&self.directory).mode();
             mode != Mode::Ai && live.covers(&request, mode == Mode::Confirm)
         });
         if let (false, Some(session), Some(title)) =
@@ -929,7 +946,7 @@ impl Hub {
             live.driver = Driver::None;
             live.used = Instant::now();
         }
-        self.fail_requests(&id, "pi-rs stopped before it answered");
+        self.fail_requests(&id, "the process stopped before it answered");
         self.sessions_changed();
     }
 
@@ -1559,11 +1576,12 @@ impl Hub {
                     // Showing too much beats hiding sessions behind an error.
                     let archive = store::Archive::load(&directory).unwrap_or_default();
                     let mut listed = live;
+                    let open = claude::open_sessions(&catalog.claude);
                     for known in sessions(&catalog) {
                         if listed.contains_key(&known.id) {
                             continue;
                         }
-                        let summary = session::summary(
+                        let mut summary = session::summary(
                             &known.id,
                             known.title.as_deref(),
                             &known.folder,
@@ -1576,6 +1594,13 @@ impl Hub {
                             false,
                             known.bot.as_ref(),
                         );
+                        if known.claude {
+                            summary["agent"] = json!(claude::PROVIDER);
+                            if let Some(busy) = open.get(&known.id) {
+                                summary["in_terminal"] = json!(true);
+                                summary["state"] = json!(if *busy { "running" } else { "idle" });
+                            }
+                        }
                         listed.insert(known.id, summary);
                     }
                     let mut listed: Vec<Value> = listed
@@ -1605,7 +1630,7 @@ impl Hub {
                     Err(error) => return Some(Err(error)),
                 };
                 if let Some((provider, model)) = saved
-                    && provider == models::CHATGPT
+                    && (provider == models::CHATGPT || provider == claude::PROVIDER)
                 {
                     let mut checked = params.clone();
                     checked["provider"] = json!(provider);
@@ -1621,7 +1646,7 @@ impl Hub {
                     Ok(folder) => folder,
                     Err(error) => return Some(Err(error)),
                 };
-                self.folder_catalog(phone, id, folder, None);
+                self.folder_catalog(phone, id, folder, None, self.claude.clone());
                 None
             }
             "session.model" | "session.createWithModel" | "session.promptWithModel" => {
@@ -1697,6 +1722,9 @@ impl Hub {
                     sessions(&catalog);
                     path_of(&catalog, id)
                 })?;
+                if claude::owns(&catalog.claude, &path) {
+                    return Live::load_claude(&path).ok();
+                }
                 let live = Live::load(&path).ok()?;
                 Some(live.for_bot(Bot::of(&catalog.bots, &path)))
             })
@@ -1714,7 +1742,7 @@ impl Hub {
         let directory = self.directory.clone();
         let live = self.live(id)?;
         live.transcript.flush();
-        let mode = Gate::new(&directory, &live.path).mode();
+        let mode = live.gate(&directory).mode();
         let continued = epoch
             .zip(after)
             .and_then(|(epoch, after)| live.transcript.since(epoch, after));
@@ -1914,28 +1942,23 @@ impl Hub {
             Err(error) => return Some(Err(error)),
         };
         let session = uuid::Uuid::new_v4().to_string();
-        let sender = match self.spawn(&session, &folder, Start::New(model.as_ref())) {
+        let claude = model
+            .as_ref()
+            .is_some_and(|model| model.provider == claude::PROVIDER);
+        let sender = match self.spawn(&session, &folder, Start::New(model.as_ref()), claude) {
             Ok(sender) => sender,
             Err(error) => return Some(Err(("failed", error.to_string()))),
         };
         self.sessions.insert(
             session.clone(),
             Live {
-                id: session.clone(),
-                // Its child reports the real path before anything needs it.
-                path: PathBuf::new(),
-                folder,
-                transcript: Transcript::new(),
                 driver: Driver::Child(sender),
-                running: false,
-                asked: indexmap::IndexMap::new(),
-                allows_changes: false,
                 review: review::Turn::first(params),
-                used: Instant::now(),
                 prompted: Some(Instant::now()),
                 notices: Notices::for_phone(),
-                bot: None,
-                length: 0,
+                claude: claude.then(claude::Stored::default),
+                // Its child reports the real path before anything needs it.
+                ..Live::new(session.clone(), PathBuf::new(), folder)
             },
         );
         self.ask_child(&session, None, json!({"type":"get_state"}));
@@ -1957,11 +1980,20 @@ impl Hub {
         id: &str,
         folder: &Path,
         start: Start<'_>,
+        claude: bool,
     ) -> Result<mpsc::UnboundedSender<Value>> {
         let (inputs, session) = (self.inputs.clone(), id.to_owned());
-        spawn(&self.pi, id, folder, start, move |value| {
+        let lines = move |value| {
             let _ = inputs.send(Input::Child(session.clone(), value));
-        })
+        };
+        if !claude {
+            return spawn(&self.pi, id, folder, start, lines);
+        }
+        let program = self
+            .claude
+            .as_ref()
+            .ok_or_else(|| Error::Config("Claude Code is not installed".into()))?;
+        claude::spawn(program, &self.catalog.claude, id, folder, start, lines)
     }
 
     /// Send a command to a session's child. The phone gets its answer.
@@ -2117,7 +2149,14 @@ impl Hub {
     }
 
     fn delete(&mut self, session: &str) -> Answer {
-        let path = self.live(session)?.path.clone();
+        let directory = self.directory.clone();
+        let live = self.live(session)?;
+        let path = live.path.clone();
+        let gate = live.gate(&directory);
+        let claude = live.claude.is_some();
+        if claude && claude::open_sessions(&self.catalog.claude).contains_key(session) {
+            return Err(("busy", CLAUDE_OPEN.into()));
+        }
         // pi-rs locks the file it works on, also in a terminal that does not
         // run this extension. Hold the lock until the file is gone.
         let file = std::fs::OpenOptions::new()
@@ -2128,8 +2167,12 @@ impl Hub {
         if file.try_lock().is_err() {
             return Err(("busy", "pi has this session open".into()));
         }
-        let gate = Gate::new(&self.directory, &path);
-        std::fs::remove_file(&path).map_err(|error| ("failed", error.to_string()))?;
+        let removed = if claude {
+            claude::delete(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        removed.map_err(|error| ("failed", error.to_string()))?;
         gate.forget();
         self.sessions.remove(session);
         // A leftover entry names nothing any more.
@@ -2148,14 +2191,19 @@ impl Hub {
             return Ok(());
         }
         let folder = live.folder.clone();
+        let claude = live.claude.is_some();
         if !folder.is_dir() {
             return Err(("not_found", "the folder of this session is gone".into()));
         }
+        if claude && claude::open_sessions(&self.catalog.claude).contains_key(id) {
+            return Err(("failed", CLAUDE_OPEN.into()));
+        }
         let sender = self
-            .spawn(id, &folder, Start::Resume(choice))
+            .spawn(id, &folder, Start::Resume(choice), claude)
             .map_err(|error| ("failed", error.to_string()))?;
         if let Some(live) = self.sessions.get_mut(id) {
             live.driver = Driver::Child(sender);
+            live.in_claude = false;
         }
         Ok(())
     }
@@ -2211,7 +2259,7 @@ impl Hub {
         let steer = matches!(live.driver, Driver::Terminal(_)).then_some(text);
         // Before pi-rs hears it: from now on, tools ask here if they should.
         if !live.path.as_os_str().is_empty()
-            && let Err(error) = Gate::new(&self.directory, &live.path).phone_speaks(steer)
+            && let Err(error) = live.gate(&self.directory).phone_speaks(steer)
         {
             return Some(Err(("failed", error.to_string())));
         }
@@ -2301,15 +2349,26 @@ impl Hub {
         id: &Value,
         folder: PathBuf,
         current: Option<(String, String)>,
+        claude: Option<PathBuf>,
     ) {
         let (inputs, phone, id) = (self.inputs.clone(), phone.to_owned(), id.clone());
         let (pi, directory) = (self.pi.clone(), self.directory.clone());
         tokio::spawn(async move {
-            let (general, account) = tokio::join!(
+            let claude = async {
+                match claude {
+                    Some(program) => claude::models(&program, &directory).await,
+                    None => None,
+                }
+            };
+            let (general, account, claude) = tokio::join!(
                 models::for_folder(&pi, &folder),
-                models::chatgpt(&pi, &directory)
+                models::chatgpt(&pi, &directory),
+                claude
             );
             let mut result = models::combined(general, account);
+            if let Some(rows) = result["models"].as_array_mut() {
+                rows.extend(claude.into_iter().flatten());
+            }
             if let Some((provider, model)) = current {
                 result["current"] = json!({"provider":provider,"id":model});
             }
@@ -2321,6 +2380,37 @@ impl Hub {
         });
     }
 
+    /// A conversation of Claude Code stays with its models.
+    fn claude_catalog(&self, phone: &str, id: &Value, current: Option<String>) {
+        let (inputs, phone, id) = (self.inputs.clone(), phone.to_owned(), id.clone());
+        let (program, directory) = (self.claude.clone(), self.directory.clone());
+        tokio::spawn(async move {
+            let rows = match program {
+                Some(program) => claude::models(&program, &directory).await,
+                None => None,
+            };
+            let answer = match rows {
+                Some(mut rows) => {
+                    // A conversation from the computer names its exact model.
+                    if let Some(current) = &current
+                        && !rows.iter().any(|row| row["id"] == current.as_str())
+                    {
+                        rows.push(json!({
+                            "provider":claude::PROVIDER,"id":current,"name":current
+                        }));
+                    }
+                    Ok(json!({
+                        "models":rows,"signed_in":null,
+                        "current":current
+                            .map(|model| json!({"provider":claude::PROVIDER,"id":model}))
+                    }))
+                }
+                None => Err(("failed", CLAUDE_LOGIN.into())),
+            };
+            let _ = inputs.send(Input::Finished { phone, id, answer });
+        });
+    }
+
     fn models(&mut self, phone: &str, id: &Value, session: &str) -> Option<Answer> {
         // Browsing must not restart a saved plan session on the default
         // provider. Even after logout the user can choose a different model.
@@ -2328,6 +2418,11 @@ impl Hub {
             Ok(live) => live,
             Err(error) => return Some(Err(error)),
         };
+        if live.claude.is_some() {
+            let current = live.transcript.model.clone().map(|(_, model)| model);
+            self.claude_catalog(phone, id, current);
+            return None;
+        }
         if matches!(live.driver, Driver::None)
             && live
                 .transcript
@@ -2337,7 +2432,7 @@ impl Hub {
         {
             let folder = live.folder.clone();
             let current = live.transcript.model.clone();
-            self.folder_catalog(phone, id, folder, current);
+            self.folder_catalog(phone, id, folder, current, None);
             return None;
         }
         if let Err(error) = self.driven(session, None) {
@@ -2367,6 +2462,21 @@ impl Hub {
             provider,
             id: model,
         } = choice;
+        let live = match self.live(session) {
+            Ok(live) => live,
+            Err(error) => return Some(Err(error)),
+        };
+        if live.claude.is_some() != (provider == claude::PROVIDER) {
+            return Some(Err((
+                "invalid",
+                "start a new conversation to change between Claude Code and pi".into(),
+            )));
+        }
+        if live.claude.is_some() && matches!(live.driver, Driver::None) {
+            // The next message starts Claude Code with it.
+            live.transcript.select_model(provider, model);
+            return Some(Ok(json!({})));
+        }
         if let Err(error) = self.driven(session, (provider == models::CHATGPT).then_some(choice)) {
             return Some(Err(error));
         }
@@ -2404,7 +2514,7 @@ impl Hub {
         if live.path.as_os_str().is_empty() {
             return Err(("busy", "this session is still starting".into()));
         }
-        Gate::new(&directory, &live.path)
+        live.gate(&directory)
             .set_mode(mode)
             .map_err(|error| ("failed", error.to_string()))?;
         live.allows_changes = false;
@@ -2434,8 +2544,7 @@ impl Hub {
             registered,
             open,
             complete: asked.complete,
-            file_change: asked.file_change
-                && Gate::new(&self.directory, &live.path).mode() == Mode::Confirm,
+            file_change: asked.file_change && live.gate(&self.directory).mode() == Mode::Confirm,
         };
         let allowed = approval::may_run(state, decision, params["verified"] == true);
         if !allowed && decision != Decision::Deny {
@@ -2463,7 +2572,7 @@ impl Hub {
         let Some(live) = self.sessions.get_mut(id) else {
             return;
         };
-        let mode = Gate::new(&self.directory, &live.path).mode();
+        let mode = live.gate(&self.directory).mode();
         if mode != Mode::Ai {
             if let Some(allowed) = live.ask(dialog.clone(), message, mode == Mode::Confirm) {
                 self.respond(id, dialog, allowed);
@@ -2501,7 +2610,7 @@ impl Hub {
         let Some(check) = live.review.finish(token) else {
             return;
         };
-        let current = check.current && Gate::new(&self.directory, &live.path).mode() == Mode::Ai;
+        let current = check.current && live.gate(&self.directory).mode() == Mode::Ai;
         let scope = serde_json::from_str(&check.message).map_or(Scope::Blocked, |request| {
             review::scope(&live.folder, &request)
         });
@@ -2556,22 +2665,36 @@ impl Hub {
             if let Some(live) = self.sessions.get_mut(id) {
                 if live.running {
                     live.transcript
-                        .notice("error", "The pi-rs process of this session stopped.");
+                        .notice("error", "The process of this session stopped.");
                 }
                 live.settle();
                 live.prompted = None;
                 if matches!(live.driver, Driver::Child(_) | Driver::Closing) {
                     live.driver = Driver::None;
                 }
+                if let Some(stored) = &mut live.claude {
+                    if !live.path.is_file()
+                        && let Some(path) = claude::locate(&self.catalog.claude, id)
+                    {
+                        live.path = path;
+                    }
+                    // The phone already has what this process wrote.
+                    let steps = tokio::task::block_in_place(|| stored.follow(&live.path));
+                    for step in steps {
+                        if let claude::Step::Title(title) = step {
+                            live.transcript.title = Some(title);
+                        }
+                    }
+                }
             }
-            self.fail_requests(id, "pi-rs stopped before it answered");
+            self.fail_requests(id, "the process stopped before it answered");
             self.sessions_changed();
             self.resume_later();
             return;
         };
         if value["type"] == NEVER_STARTED {
             let reason = value["reason"].as_str().unwrap_or_default();
-            self.fail_requests(id, &format!("pi did not start: {reason}"));
+            self.fail_requests(id, &format!("it did not start: {reason}"));
         } else if value["type"] == "response" {
             self.child_answered(id, &value);
         } else {
@@ -2625,7 +2748,7 @@ impl Hub {
                 let ready = match value["data"]["sessionFile"].as_str() {
                     Some(path) => {
                         live.path = path.into();
-                        let gate = Gate::new(&self.directory, &live.path);
+                        let gate = live.gate(&self.directory);
                         gate.phone_speaks(None)
                             .and_then(|()| match first.mode {
                                 None => Ok(()),
@@ -2730,11 +2853,14 @@ impl Hub {
         live.used = Instant::now();
         match value["type"].as_str() {
             Some("record") => {
-                let Ok(record) =
+                let Ok(mut record) =
                     serde_json::from_value::<pi_rs_core::Record>(value["record"].clone())
                 else {
                     return;
                 };
+                if live.claude.is_some() {
+                    record.id = live.transcript.next_record();
+                }
                 let title = live.transcript.title.clone();
                 live.review.observe(&record.event);
                 let applied = live.transcript.apply(&record);
@@ -2836,8 +2962,17 @@ impl Hub {
             return;
         };
         let path = live.path.clone();
-        if let Ok(fresh) = tokio::task::block_in_place(|| Live::load(&path)) {
+        let claude = live.claude.is_some();
+        let fresh = tokio::task::block_in_place(|| {
+            if claude {
+                Live::load_claude(&path)
+            } else {
+                Live::load(&path)
+            }
+        });
+        if let Ok(fresh) = fresh {
             live.transcript = fresh.transcript;
+            live.claude = fresh.claude;
             self.reopen(id);
         }
     }
@@ -2964,10 +3099,16 @@ impl Hub {
             })
             .collect();
         self.follow_bots(&watched);
+        self.follow_claude(&watched);
         for live in self.sessions.values_mut() {
             if !live.busy()
                 && matches!(live.driver, Driver::Child(_))
-                && live.used.elapsed() > IDLE_CHILD
+                && live.used.elapsed()
+                    > if self.starting.contains_key(&live.id) {
+                        STARTING_CHILD
+                    } else {
+                        IDLE_CHILD
+                    }
             {
                 live.driver = Driver::Closing;
             }
@@ -3030,6 +3171,47 @@ impl Hub {
             if rebuild {
                 self.rebuild(id);
             }
+        }
+    }
+
+    /// Claude Code at the computer tells nothing by itself: read what it added
+    /// to the conversations that phones look at.
+    fn follow_claude(&mut self, watched: &[String]) {
+        let followed: Vec<&String> = watched
+            .iter()
+            .filter(|id| {
+                self.sessions.get(*id).is_some_and(|live| {
+                    live.claude.is_some() && matches!(live.driver, Driver::None)
+                })
+            })
+            .collect();
+        if followed.is_empty() {
+            return;
+        }
+        let open = claude::open_sessions(&self.catalog.claude);
+        let mut changed = false;
+        for id in followed {
+            let Some(live) = self.sessions.get_mut(id) else {
+                continue;
+            };
+            let Some(stored) = &mut live.claude else {
+                continue;
+            };
+            let steps = tokio::task::block_in_place(|| stored.follow(&live.path));
+            let applied = live.transcript.add(steps);
+            let running = open.get(id) == Some(&true);
+            let in_claude = open.contains_key(id);
+            changed |= std::mem::replace(&mut live.in_claude, in_claude) != in_claude;
+            if std::mem::replace(&mut live.running, running) != running {
+                live.emit_state();
+                changed = true;
+            }
+            if applied == Applied::Rebuild {
+                self.rebuild(id);
+            }
+        }
+        if changed {
+            self.sessions_changed();
         }
     }
 
@@ -3128,6 +3310,11 @@ pub(crate) fn clean_label(label: &str) -> String {
         .to_owned()
 }
 
+/// Whether a phone started or continued this conversation of Claude Code.
+fn started_here(remote: &Path, id: &str) -> bool {
+    Gate::new(remote, &remote.join("claude").join(id)).spoken()
+}
+
 fn path_of(catalog: &Catalog, id: &str) -> Option<PathBuf> {
     let catalog = catalog
         .read
@@ -3139,6 +3326,10 @@ fn path_of(catalog: &Catalog, id: &str) -> Option<PathBuf> {
         // The sandbox writes a Bot's file: it cannot stand in for another.
         .min_by_key(|(_, known)| known.bot.is_some())
         .map(|(path, _)| path.clone())
+}
+
+fn dated(path: PathBuf) -> Option<(SystemTime, PathBuf)> {
+    Some((path.metadata().ok()?.modified().ok()?, path))
 }
 
 /// Stored sessions, newest first. A file is read again only when it changed.
@@ -3166,11 +3357,19 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
                 .is_some_and(|extension| extension == "jsonl")
         })
         .chain(bot::files(&catalog.bots))
-        .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
+        .filter_map(dated)
         .collect();
     files.sort_by(|left, right| right.cmp(left));
     files.truncate(200);
-    let bots = &catalog.bots;
+    let mut claudes: Vec<_> = claude::files(&catalog.claude)
+        .into_iter()
+        .filter_map(dated)
+        .collect();
+    claudes.sort_by(|left, right| right.cmp(left));
+    claudes.truncate(200);
+    files.extend(claudes);
+    files.sort_by(|left, right| right.cmp(left));
+    let (bots, root, remote) = (&catalog.bots, &catalog.claude, store::directory());
     let mut catalog = catalog
         .read
         .lock()
@@ -3182,16 +3381,31 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
             .and_then(Option::as_ref)
             .is_some_and(|known| known.modified == *modified);
         if !fresh {
-            let known = Live::load(path)
-                .ok()
-                .map(|live| live.for_bot(Bot::of(bots, path)))
-                .map(|live| Known {
+            let known = if claude::owns(root, path) {
+                claude::peek(path).map(|peek| Known {
                     modified: *modified,
-                    id: live.id,
-                    title: live.transcript.title,
-                    folder: live.folder,
-                    bot: live.bot,
-                });
+                    // Work of other programs stays out of the list.
+                    title: peek
+                        .title
+                        .filter(|_| !peek.automatic || started_here(&remote, &peek.id)),
+                    id: peek.id,
+                    folder: peek.folder,
+                    bot: None,
+                    claude: true,
+                })
+            } else {
+                Live::load(path)
+                    .ok()
+                    .map(|live| live.for_bot(Bot::of(bots, path)))
+                    .map(|live| Known {
+                        modified: *modified,
+                        id: live.id,
+                        title: live.transcript.title,
+                        folder: live.folder,
+                        bot: live.bot,
+                        claude: false,
+                    })
+            };
             catalog.insert(path.clone(), known);
         } else if let Some(Some(known)) = catalog.get_mut(path)
             && known.bot.is_some()
@@ -3209,17 +3423,23 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
         .filter(|known| known.bot.is_none())
         .map(|known| known.id.clone())
         .collect();
+    let mut claudes = 0;
     known
         .into_iter()
         .filter(|known| known.bot.is_none() || !own.contains(&known.id))
         // A session nobody wrote in is not worth showing.
         .filter(|known| known.title.is_some())
+        .filter(|known| {
+            claudes += usize::from(known.claude);
+            !known.claude || claudes <= MOST_CLAUDE
+        })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::Transcript;
 
     struct World {
         hub: Hub,
@@ -3273,6 +3493,7 @@ mod tests {
                 sessions: HashMap::new(),
                 announced: HashMap::new(),
                 pi: "pi".into(),
+                claude: None,
                 starting: HashMap::new(),
                 later: HashMap::new(),
                 waits_for_terminals: Instant::now() - TERMINALS_ARRIVE,
@@ -3319,6 +3540,8 @@ mod tests {
             let (sender, terminal) = mpsc::unbounded_channel();
             self.hub.locals.insert(1, sender);
             let mut live = Live {
+                in_claude: false,
+                claude: None,
                 id: "s".into(),
                 path: "/s.jsonl".into(),
                 folder: "/".into(),
@@ -5113,5 +5336,374 @@ else:
             &id,
         );
         assert_eq!(answer["result"], json!({}));
+    }
+
+    impl World {
+        /// Run until the condition holds, as `serve` would.
+        async fn until(&mut self, what: &str, holds: impl Fn(&Hub) -> bool) {
+            let end = Instant::now() + Duration::from_secs(90);
+            while !holds(&self.hub) {
+                assert!(Instant::now() < end, "{what}");
+                if let Ok(Some(input)) =
+                    tokio::time::timeout(Duration::from_millis(500), self._inputs.recv()).await
+                {
+                    self.hub.handle(input);
+                } else {
+                    self.hub.sweep();
+                }
+            }
+        }
+
+        async fn asks(
+            &mut self,
+            owner: &TestPhone,
+            id: &str,
+            method: &str,
+            params: Value,
+        ) -> Value {
+            self.hub.request(
+                1,
+                &owner.key,
+                &json!({"id":id,"method":method,"params":params}),
+            );
+            let key = owner.key.clone();
+            self.until(method, |hub| {
+                hub.replies[&key]
+                    .answers
+                    .get(id)
+                    .is_some_and(Option::is_some)
+            })
+            .await;
+            self.answers(owner, id).unwrap()
+        }
+    }
+
+    /// Uses the owner's Claude plan for a few very short turns.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a signed-in Claude Code"]
+    async fn real_claude_works_for_a_phone() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        let folder = world._directory.path().canonicalize().unwrap().join("work");
+        std::fs::create_dir(&folder).unwrap();
+        world.hub.claude = claude::program();
+        world.hub.catalog.claude = claude::root();
+        // The phone only offers folders with a conversation.
+        let id = uuid::Uuid::new_v4().to_string();
+        let projects = claude::root()
+            .join("projects")
+            .join(format!("-pi-remote-test-{id}"));
+        std::fs::create_dir_all(&projects).unwrap();
+        let earlier = projects.join(format!("{id}.jsonl"));
+        std::fs::write(
+            &earlier,
+            format!(
+                "{}\n",
+                json!({"type":"user","uuid":"a","parentUuid":null,"cwd":folder,
+                    "entrypoint":"cli","message":{"role":"user","content":"Earlier"}})
+            ),
+        )
+        .unwrap();
+        let rows = claude::models(&claude::program().unwrap(), &folder)
+            .await
+            .unwrap();
+        eprintln!("{rows:?}");
+        assert!(rows.iter().any(|row| row["id"] == "haiku"));
+
+        let answer = world
+            .asks(
+                &owner,
+                "1",
+                "session.createWithModel",
+                json!({
+                    "folder":folder,"provider":claude::PROVIDER,"id":"haiku","aiReview":true,
+                    "mode":"confirm",
+                    "text":"Use the Write tool to create a.txt with the text hello. Then say done."
+                }),
+            )
+            .await;
+        eprintln!("{answer}");
+        let session = answer["result"]["session"].as_str().unwrap().to_owned();
+        world
+            .until("approval", |hub| !hub.sessions[&session].asked.is_empty())
+            .await;
+        let asked = world.hub.sessions[&session].asked.values().next().unwrap();
+        eprintln!("{}", asked.shown);
+        assert!(asked.file_change && asked.shown["diff"].is_string());
+        assert!(!folder.join("a.txt").exists());
+        let approval = asked.shown["id"].clone();
+        let answer = world
+            .asks(
+                &owner,
+                "2",
+                "approval.answer",
+                json!({
+                    "session":session,"approval":approval,"decision":"allow_once","verified":true
+                }),
+            )
+            .await;
+        assert!(answer["error"].is_null(), "{answer}");
+        world
+            .until("first turn", |hub| !hub.sessions[&session].busy())
+            .await;
+        assert!(folder.join("a.txt").exists());
+        let live = world.hub.sessions.get_mut(&session).unwrap();
+        live.transcript.flush();
+        let shown = live.transcript.snapshot();
+        eprintln!("{shown:#?}");
+
+        // It ends by itself, and the next message continues the conversation.
+        world
+            .until("the end of the process", |hub| {
+                matches!(hub.sessions[&session].driver, Driver::None)
+            })
+            .await;
+        let path = world.hub.sessions[&session].path.clone();
+        assert!(path.is_file());
+        let kinds = |items: &[Value]| {
+            items
+                .iter()
+                .map(|item| {
+                    (
+                        item["kind"].clone(),
+                        item["text"].clone(),
+                        item["title"].clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let stored = Live::load_claude(&path).unwrap();
+        assert_eq!(kinds(&stored.transcript.snapshot()), kinds(&shown));
+        world.hub.sessions.get_mut(&session).unwrap().used = Instant::now();
+        world
+            .asks(
+                &owner,
+                "3",
+                "session.prompt",
+                json!({
+                    "session":session,"aiReview":true,
+                    "text":"Which file did you create? Answer with its name only."
+                }),
+            )
+            .await;
+        world
+            .until("second turn", |hub| !hub.sessions[&session].busy())
+            .await;
+        let live = world.hub.sessions.get_mut(&session).unwrap();
+        live.transcript.flush();
+        let last = live.transcript.snapshot().last().unwrap().clone();
+        eprintln!("{last}");
+        assert!(last["text"].as_str().unwrap().contains("a.txt"));
+
+        // A long answer can be stopped.
+        world
+            .asks(&owner, "4", "session.prompt", json!({
+                "session":session,"aiReview":true,"text":"Without any tool, write a story of 3000 words about a lighthouse."
+            }))
+            .await;
+        world
+            .until("text", |hub| hub.sessions[&session].transcript.has_unsent())
+            .await;
+        world
+            .asks(&owner, "5", "session.abort", json!({"session":session}))
+            .await;
+        world
+            .until("the stop", |hub| !hub.sessions[&session].busy())
+            .await;
+        let listed: Vec<_> = sessions(&world.hub.catalog)
+            .into_iter()
+            .filter(|known| known.folder == folder)
+            .collect();
+        eprintln!("listed: {}", listed.len());
+        world
+            .until("the end of the process", |hub| {
+                matches!(hub.sessions[&session].driver, Driver::None)
+            })
+            .await;
+        let answer = world
+            .asks(&owner, "6", "session.delete", json!({"session":session}))
+            .await;
+        assert!(answer["error"].is_null(), "{answer}");
+        assert!(!path.exists());
+        std::fs::remove_file(earlier).unwrap();
+        std::fs::remove_dir(projects).unwrap();
+        let _ = std::fs::remove_dir(path.parent().unwrap());
+    }
+
+    /// A Claude Code that answers without a model: it asks before it writes.
+    const FAKE_CLAUDE: &str = r#"#!/bin/sh
+if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit; fi
+echo "$*" >> "$(dirname "$0")/args"
+while read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      id=$(echo "$line" | sed 's/.*"request_id":"\([a-z]*\)".*/\1/')
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"'$id'","response":{"models":[{"value":"opus","displayName":"Opus"}]}}}';;
+    *'"type":"user"'*)
+      echo '{"type":"system","subtype":"init"}'
+      echo '{"type":"assistant","message":{"model":"m","content":[{"type":"tool_use","id":"t","name":"Write","input":{"file_path":"a.txt","content":"x"}}]}}'
+      echo '{"type":"control_request","request_id":"w","request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"t","input":{"file_path":"a.txt","content":"x"}}}';;
+    *'"allow"'*)
+      echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"written"}]}}'
+      echo '{"type":"assistant","message":{"model":"m","content":[{"type":"text","text":"Done"}]}}'
+      echo '{"type":"result","is_error":false}';;
+  esac
+done
+"#;
+
+    /// A hub with that program and one stored conversation.
+    fn with_claude(owner: &TestPhone) -> (World, PathBuf, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut world = World::new(&[owner]);
+        assert!(world.join(1, owner));
+        let base = world._directory.path().canonicalize().unwrap();
+        let program = base.join("claude");
+        std::fs::write(&program, FAKE_CLAUDE).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (folder, config) = (base.join("work"), base.join("config"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir_all(config.join("projects/p")).unwrap();
+        std::fs::create_dir_all(config.join("sessions")).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            config.join(format!("projects/p/{id}.jsonl")),
+            format!(
+                "{}\n{}\n",
+                json!({"type":"user","uuid":"a","parentUuid":null,"cwd":folder,
+                    "entrypoint":"cli","message":{"content":"Earlier"}}),
+                json!({"type":"assistant","uuid":"b","parentUuid":"a","message":{
+                    "model":"claude-x","content":[{"type":"text","text":"Yes"}]}})
+            ),
+        )
+        .unwrap();
+        world.hub.claude = Some(program);
+        world.hub.catalog.claude = config;
+        (world, folder, id)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_starts_claude_code_and_allows_what_it_does() {
+        let owner = phone();
+        let (mut world, folder, _) = with_claude(&owner);
+        let answer = world
+            .asks(
+                &owner,
+                "1",
+                "session.createWithModel",
+                json!({"folder":folder,"provider":claude::PROVIDER,"id":"opus",
+                    "aiReview":true,"mode":"confirm","text":"Write it"}),
+            )
+            .await;
+        let session = answer["result"]["session"].as_str().unwrap().to_owned();
+        world
+            .until("approval", |hub| !hub.sessions[&session].asked.is_empty())
+            .await;
+        let live = &world.hub.sessions[&session];
+        assert_eq!(live.summary()["agent"], claude::PROVIDER);
+        let asked = live.asked.values().next().unwrap().shown.clone();
+        assert!(asked["diff"].as_str().unwrap().contains("+x"));
+        assert_eq!(asked["can_allow_session"], true);
+        world
+            .asks(
+                &owner,
+                "2",
+                "approval.answer",
+                json!({"session":session,"approval":asked["id"],
+                    "decision":"allow_once","verified":true}),
+            )
+            .await;
+        world
+            .until("the end", |hub| !hub.sessions[&session].busy())
+            .await;
+        let items = world.hub.sessions[&session].transcript.snapshot();
+        let kinds: Vec<_> = items.iter().map(|item| item["kind"].clone()).collect();
+        assert_eq!(kinds, ["user", "tool", "assistant"]);
+        assert_eq!(items[1]["status"], "done");
+        let args = std::fs::read_to_string(world._directory.path().join("args")).unwrap();
+        assert!(args.contains(&format!("--session-id={session}")) && args.contains("--model=opus"));
+        assert!(args.contains("--permission-mode=default"));
+        // Nobody answered the trust question for this folder.
+        assert!(args.contains("--setting-sources=user"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_start_is_not_idle() {
+        let owner = phone();
+        let (mut world, folder, _) = with_claude(&owner);
+        let program = world.hub.claude.clone().unwrap();
+        std::fs::write(&program, "#!/bin/sh\necho '{\"type\":\"note\"}'\nread -r line\necho 'No disk' >&2\nread -r line\n").unwrap();
+        world.hub.request(1, &owner.key, &json!({"id":"1","method":"session.createWithModel",
+            "params":{"folder":folder,"provider":claude::PROVIDER,"id":"opus","aiReview":true,"text":"Hi"}}));
+        let id = world.hub.starting.keys().next().unwrap().clone();
+        let live = world.hub.sessions.get_mut(&id).unwrap();
+        live.prompted = None;
+        live.used = Instant::now() - IDLE_CHILD * 3;
+        world.hub.sweep();
+        assert!(matches!(world.hub.sessions[&id].driver, Driver::Child(_)));
+        world.hub.sessions.get_mut(&id).unwrap().used = Instant::now() - STARTING_CHILD * 2;
+        world.until("the end", |hub| hub.starting.is_empty()).await;
+        // What it printed before its first answer does not hide the reason.
+        let answer = world.answers(&owner, "1").unwrap();
+        assert_eq!(answer["error"]["message"], "it did not start: No disk");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversation_of_claude_code_continues_unless_the_computer_has_it() {
+        let owner = phone();
+        let (mut world, _, id) = with_claude(&owner);
+        let known = sessions(&world.hub.catalog);
+        let known = known.iter().find(|known| known.id == id).unwrap();
+        assert!(known.claude && known.title.as_deref() == Some("Earlier"));
+        let note = world.hub.catalog.claude.join("sessions/1.json");
+        std::fs::write(
+            &note,
+            json!({"pid":std::process::id(),"sessionId":id,"status":"idle"}).to_string(),
+        )
+        .unwrap();
+        let prompt = json!({"session":id,"text":"More","aiReview":true});
+        let refused = world
+            .asks(&owner, "1", "session.prompt", prompt.clone())
+            .await;
+        assert_eq!(refused["error"]["message"], CLAUDE_OPEN);
+        let refused = world
+            .asks(&owner, "2", "session.delete", json!({"session":id}))
+            .await;
+        assert_eq!(refused["error"]["code"], "busy");
+        // pi cannot take over what Claude Code said.
+        let refused = world
+            .asks(
+                &owner,
+                "3",
+                "session.model",
+                json!({"session":id,"provider":"openai","id":"x"}),
+            )
+            .await;
+        assert_eq!(refused["error"]["code"], "invalid");
+        std::fs::remove_file(note).unwrap();
+        let taken = world.asks(&owner, "4", "session.prompt", prompt).await;
+        assert!(taken["error"].is_null(), "{taken}");
+        let args = std::fs::read_to_string(world._directory.path().join("args")).unwrap();
+        assert!(args.contains(&format!("--resume={id}")) && args.contains("--model=claude-x"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_sees_what_is_typed_into_claude_code_at_the_computer() {
+        use std::io::Write;
+        let owner = phone();
+        let (mut world, _, id) = with_claude(&owner);
+        world.hub.open(1, &id, &json!({})).unwrap();
+        let path = world.hub.sessions[&id].path.clone();
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"user","uuid":"c","parentUuid":"b","message":{"content":"Next"}})
+        )
+        .unwrap();
+        world.hub.sweep();
+        let items = world.hub.sessions[&id].transcript.snapshot();
+        assert_eq!(items.last().unwrap()["text"], "Next");
+        assert_eq!(items.len(), 3);
     }
 }

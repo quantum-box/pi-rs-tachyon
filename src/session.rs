@@ -12,6 +12,8 @@ use tokio::sync::mpsc;
 
 use crate::approval;
 use crate::bot::Bot;
+use crate::claude::Stored;
+use crate::gate::Gate;
 use crate::models::Choice;
 use crate::repository;
 use crate::transcript::{Call, Transcript, describe};
@@ -55,9 +57,65 @@ pub(crate) struct Live {
     pub bot: Option<Bot>,
     /// How much of a Bot's file was read.
     pub length: u64,
+    /// A conversation of Claude Code instead of pi-rs, and its file so far.
+    pub claude: Option<Stored>,
+    /// Claude Code has it open at the computer.
+    pub in_claude: bool,
 }
 
 impl Live {
+    /// A conversation that Claude Code stored.
+    pub fn load_claude(path: &Path) -> Result<Self> {
+        let (stored, steps) = Stored::open(path)?;
+        let missing = || Error::Session("this conversation has no folder".into());
+        let mut live = Self::new(
+            path.file_stem()
+                .and_then(|id| id.to_str())
+                .ok_or_else(missing)?
+                .to_owned(),
+            path.into(),
+            stored
+                .folder
+                .clone()
+                .filter(|folder| folder.is_absolute())
+                .ok_or_else(missing)?,
+        );
+        live.transcript = Transcript::from_steps(steps);
+        live.claude = Some(stored);
+        Ok(live)
+    }
+
+    pub fn new(id: String, path: PathBuf, folder: PathBuf) -> Self {
+        Self {
+            id,
+            path,
+            folder,
+            transcript: Transcript::new(),
+            driver: Driver::None,
+            running: false,
+            asked: IndexMap::new(),
+            allows_changes: false,
+            review: Default::default(),
+            used: Instant::now(),
+            prompted: None,
+            notices: Default::default(),
+            bot: None,
+            length: 0,
+            claude: None,
+            in_claude: false,
+        }
+    }
+
+    /// What decides about this session's tools. Claude Code names its file by
+    /// itself, so there the conversation's own name is used.
+    pub fn gate(&self, directory: &Path) -> Gate {
+        if self.claude.is_some() {
+            Gate::new(directory, &directory.join("claude").join(&self.id))
+        } else {
+            Gate::new(directory, &self.path)
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let length = path.metadata()?.len();
         let session = pi_rs_core::Session::snapshot(path)?;
@@ -69,21 +127,11 @@ impl Live {
             .map(PathBuf::from)
             .filter(|folder| folder.is_absolute())
             .ok_or_else(|| Error::Session("this session has no folder".into()))?;
+        let transcript = Transcript::from_session(&session);
         Ok(Self {
-            id: session.session_id().to_string(),
-            path: path.into(),
-            folder,
-            transcript: Transcript::from_session(&session),
-            driver: Driver::None,
-            running: false,
-            asked: IndexMap::new(),
-            allows_changes: false,
-            review: Default::default(),
-            used: Instant::now(),
-            prompted: None,
-            notices: Default::default(),
-            bot: None,
+            transcript,
             length,
+            ..Self::new(session.session_id().to_string(), path.into(), folder)
         })
     }
 
@@ -111,7 +159,7 @@ impl Live {
     }
 
     pub fn summary(&self) -> Value {
-        summary(
+        let mut summary = summary(
             &self.id,
             self.transcript.title.as_deref(),
             &self.folder,
@@ -120,9 +168,13 @@ impl Live {
                 .and_then(|metadata| metadata.modified())
                 .ok(),
             self.state(),
-            matches!(self.driver, Driver::Terminal(_)),
+            matches!(self.driver, Driver::Terminal(_)) || self.in_claude,
             self.bot.as_ref(),
-        )
+        );
+        if self.claude.is_some() {
+            summary["agent"] = json!(crate::claude::PROVIDER);
+        }
+        summary
     }
 
     /// Mark what belongs to a Bot. Its journal was written in the sandbox,
@@ -407,6 +459,17 @@ pub(crate) fn spawn(
             command.env_remove("PI_RS_MODEL_TOKEN");
         }
     }
+    run(command, folder, |_| true, lines)
+}
+
+/// Run a program that takes and prints one JSON value a line. `answers` knows
+/// the value that proves that it started.
+pub(crate) fn run(
+    mut command: tokio::process::Command,
+    folder: &Path,
+    answers: fn(&Value) -> bool,
+    lines: impl Fn(Option<Value>) + Send + Sync + 'static,
+) -> Result<mpsc::UnboundedSender<Value>> {
     let mut child = command
         .current_dir(folder)
         .stdin(Stdio::piped())
@@ -441,7 +504,7 @@ pub(crate) fn spawn(
                     break;
                 }
                 if let Ok(value) = serde_json::from_slice(&line) {
-                    answered = true;
+                    answered |= answers(&value);
                     lines(Some(value));
                 }
             }
@@ -611,20 +674,8 @@ mod tests {
 
     fn live(folder: &Path) -> Live {
         Live {
-            id: "s".into(),
-            path: folder.join("s.jsonl"),
-            folder: folder.into(),
-            transcript: Transcript::new(),
-            driver: Driver::None,
             running: true,
-            asked: IndexMap::new(),
-            allows_changes: false,
-            review: Default::default(),
-            used: Instant::now(),
-            prompted: None,
-            notices: Default::default(),
-            bot: None,
-            length: 0,
+            ..Live::new("s".into(), folder.join("s.jsonl"), folder.into())
         }
     }
 

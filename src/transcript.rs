@@ -9,6 +9,8 @@ use pi_rs_core::{ContentBlock, ContextContent, Event, Invocation, Outcome, Recor
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::claude::Step;
+
 /// Keep enough sent events for a phone to continue after a lost connection.
 const LOG_BYTES: usize = 4 * 1024 * 1024;
 const ITEM_COUNT: usize = 400;
@@ -68,6 +70,44 @@ impl Transcript {
         transcript.title = session.name().map(str::to_owned).or(transcript.title);
         transcript.last_record = session.records().last().map_or(0, |record| record.id);
         transcript
+    }
+
+    /// A conversation that Claude Code stored.
+    pub fn from_steps(steps: Vec<Step>) -> Self {
+        let mut transcript = Self::new();
+        transcript.add(steps);
+        transcript.log.clear();
+        transcript.log_bytes = 0;
+        transcript
+    }
+
+    /// Continue with what another program than pi-rs wrote. It numbers nothing,
+    /// so each step takes the next place.
+    pub fn add(&mut self, steps: Vec<Step>) -> Applied {
+        let mut applied = Applied::Shown;
+        for step in steps {
+            match step {
+                Step::Event(event) => {
+                    let record = Record {
+                        timestamp: None,
+                        run_id: None,
+                        version: 1,
+                        id: self.next_record(),
+                        parent: None,
+                        event: *event,
+                    };
+                    self.apply(&record);
+                }
+                Step::Notice(level, text) => self.notice(level, &text),
+                Step::Title(title) => self.title = Some(title),
+                Step::Rebuild => applied = Applied::Rebuild,
+            }
+        }
+        applied
+    }
+
+    pub fn next_record(&self) -> u64 {
+        self.last_record + 1
     }
 
     fn push(&mut self, event: Value) {
