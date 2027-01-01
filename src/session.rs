@@ -704,6 +704,17 @@ mod tests {
         let bash = request("bash", json!({"command":"ls"}));
         assert_eq!(live.ask(json!("d5"), &bash, false), Some(true));
         assert_eq!(live.asked.len(), 2);
+
+        // Several files at once, but nothing beyond changing them.
+        for (args, covered) in [
+            (json!({"paths":["a","b"],"diff":"+x"}), true),
+            (json!({"paths":["a","../b"],"diff":"+x"}), false),
+            (json!({"paths":["a"],"diff":"-x","deleted":["a"]}), false),
+            (json!({"paths":["a"],"diff":"+x","grantRoot":"/"}), false),
+            (json!({"truncated":"too large"}), false),
+        ] {
+            assert_eq!(live.covers(&request(PATCH, args), true), covered);
+        }
     }
 
     #[cfg(unix)]

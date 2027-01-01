@@ -699,15 +699,19 @@ impl Worker {
                 let changes = params["itemId"]
                     .as_str()
                     .and_then(|id| self.changes.get(id));
-                let (name, mut args) = match changes {
+                let (mut name, mut args) = match changes {
                     Some(changes) => change(changes, &self.thread.folder),
                     None => (
                         PATCH.to_owned(),
                         json!({"truncated":"the change is unknown"}),
                     ),
                 };
-                // It asks for more than this change.
+                // It asks for more than this change, so it must not pass for one:
+                // only the other form is never allowed with more in it.
                 if !params["grantRoot"].is_null() {
+                    if let Some(changes) = changes {
+                        (name, args) = combined(changes, &self.thread.folder);
+                    }
                     args["grantRoot"] = params["grantRoot"].clone();
                 }
                 (Form::Decision, name, args)
@@ -946,20 +950,10 @@ fn outcome(item: &Value) -> Outcome {
 /// A change of files as pi-rs's `write` or `edit` where it is one, so the
 /// phone shows it and the same rules apply.
 fn change(changes: &Value, folder: &Path) -> (String, Value) {
-    let changes = changes.as_array().map_or(&[][..], Vec::as_slice);
-    let short = |path: &str| {
-        Path::new(path)
-            .strip_prefix(folder)
-            .ok()
-            .and_then(Path::to_str)
-            .filter(|inner| !inner.is_empty())
-            .unwrap_or(path)
-            .to_owned()
-    };
-    if let [only] = changes
+    if let Some([only]) = changes.as_array().map(Vec::as_slice)
         && let (Some(path), Some(diff)) = (only["path"].as_str(), only["diff"].as_str())
     {
-        let path = short(path);
+        let path = short(path, folder);
         match only["kind"]["type"].as_str() {
             Some("add") => return ("write".into(), json!({"path":path,"content":diff})),
             Some("update") if only["kind"]["move_path"].is_null() => match &hunks(diff)[..] {
@@ -981,10 +975,28 @@ fn change(changes: &Value, folder: &Path) -> (String, Value) {
             _ => {}
         }
     }
+    combined(changes, folder)
+}
+
+/// The path as the folder sees it.
+fn short(path: &str, folder: &Path) -> String {
+    Path::new(path)
+        .strip_prefix(folder)
+        .ok()
+        .and_then(Path::to_str)
+        .filter(|inner| !inner.is_empty())
+        .unwrap_or(path)
+        .to_owned()
+}
+
+/// Any number of changes as one call.
+fn combined(changes: &Value, folder: &Path) -> (String, Value) {
     let (mut paths, mut deleted, mut text) = (Vec::new(), Vec::new(), String::new());
-    for change in changes {
-        let path = short(change["path"].as_str().unwrap_or_default());
-        let to = change["kind"]["move_path"].as_str().map(short);
+    for change in changes.as_array().into_iter().flatten() {
+        let path = short(change["path"].as_str().unwrap_or_default(), folder);
+        let to = change["kind"]["move_path"]
+            .as_str()
+            .map(|to| short(to, folder));
         let diff = change["diff"].as_str().unwrap_or_default();
         let (old, new) = match change["kind"]["type"].as_str() {
             Some("add") => ("/dev/null", path.as_str()),
@@ -1883,6 +1895,14 @@ mod tests {
             shown(&out)["args"],
             json!({"path":"src/a.rs","oldText":"same\nold\n","newText":"same\nnew\n"})
         );
+        // More than this change is not a mere change of a file.
+        let mut more = request.clone();
+        more["params"]["grantRoot"] = json!("/work");
+        let out = hear(&mut worker, more);
+        let wider = shown(&out);
+        assert_eq!(wider["toolName"], PATCH);
+        assert_eq!(wider["args"]["grantRoot"], "/work");
+        assert_eq!(wider["args"]["paths"], json!(["src/a.rs"]));
         // A change that was never described cannot be allowed.
         let mut unknown = request;
         unknown["params"]["itemId"] = json!("g");
