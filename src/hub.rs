@@ -1381,7 +1381,8 @@ impl Hub {
             {
                 // One app per computer: whoever lost its key gets a new place.
                 gone.extend(host.clients.iter().filter(|c| c.this_computer).cloned());
-                host.clients.retain(|held| !held.this_computer);
+                host.clients
+                    .retain(|held| !held.this_computer && held.public_key != client.public_key);
                 let key = client.public_key.clone();
                 let label = client.label.clone();
                 host.clients.push(client);
@@ -1404,6 +1405,10 @@ impl Hub {
             }
         };
         self.answer_pairing(peer, accepted);
+        // The server knows a key that came again by the same id.
+        if let Some(host) = &self.host {
+            gone.retain(|old| host.clients.iter().all(|held| held.id != old.id));
+        }
         if let Some(host) = self.host.clone().filter(|_| !gone.is_empty()) {
             let account = self.account.clone();
             tokio::spawn(async move {
