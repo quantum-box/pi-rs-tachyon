@@ -324,7 +324,8 @@ with the tool `network`.
 `{"session":Session,"epoch","seq","reset":bool,"items":[Item],"events":[Event],"approvals":[Approval],"model":{"provider","id"}|null,"mode":"auto"|"confirm","aiReview":bool}`.
 An older Mac sends no `mode`; it always confirms.
 With `reset: true`, replace everything with `items`. With `reset: false`, `items`
-is empty and `events` continues after `after`. Only the opened session sends
+is empty and `events` continues after `after`. These events come bare, without
+the envelope below: they are in order, have no gap and end at the answer's `seq`. Only the opened session sends
 events. Opening another session closes the first. `epoch` is a string.
 
 Events are `{"event":{...},"session","epoch","seq"}`. `seq` grows by one per
