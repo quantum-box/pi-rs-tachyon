@@ -29,11 +29,13 @@ use crate::notices::{self, Notice, Notices, session_ref};
 use crate::power;
 use crate::questions::{self, Question};
 use crate::relay::{Ended, Heard, Said};
+use crate::repository;
 use crate::review::{self, Scope, Verdict};
 use crate::session::{self, Driver, Live, NEVER_STARTED, Start, spawn};
 use crate::store::{self, Host};
 use crate::transcript::Applied;
 use crate::workspace::{self, Workspace};
+use crate::worktree::{self, Worktree};
 
 const FLUSH: Duration = Duration::from_millis(100);
 /// How the child's own permission gate (`--acp-permissions`) titles a question.
@@ -48,6 +50,8 @@ const STARTING_CHILD: Duration = Duration::from_secs(120);
 const ACCEPTING: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 /// How long an accepted message may take to show in the conversation's file.
 const HANDED_RUN: Duration = Duration::from_secs(5);
+const STALE_WORKTREE: &str =
+    "リモートから最新の変更を取得できなかったため、前回取得した時点のコードから始めています。";
 const UNUSED_SESSION: Duration = Duration::from_secs(30 * 60);
 const REMEMBERED: usize = 512;
 const TEXT_LIMIT: usize = 256 * 1024;
@@ -85,6 +89,8 @@ enum Input {
     ChatGptChecked(Later, PathBuf, bool),
     /// Codex started a conversation for this first message, or could not.
     Begun(Box<Begun>),
+    /// The worktree for this first message, or why there is none.
+    Apart(Box<Apart>),
     /// The result of work done beside the loop, for one phone's request.
     Finished {
         phone: String,
@@ -113,6 +119,8 @@ type Begun = (
     PathBuf,
     std::result::Result<agent::Begun, String>,
 );
+
+type Apart = (FirstMessage, Value, std::result::Result<Worktree, String>);
 
 enum Phone {
     Shaking {
@@ -174,6 +182,15 @@ struct FirstMessage {
     model: Option<Choice>,
     /// Who decides about its tools, when the phone chose that for a new session.
     mode: Option<Mode>,
+    /// Made for this session, and taken back if it does not start.
+    worktree: Option<Worktree>,
+}
+
+/// Nothing worked in it yet.
+fn discard(worktree: Option<Worktree>) {
+    if let Some(worktree) = worktree {
+        tokio::spawn(worktree.remove());
+    }
 }
 
 struct Pairing {
@@ -732,6 +749,10 @@ impl Hub {
             Input::Begun(begun) => {
                 let (first, params, folder, begun) = *begun;
                 self.begun(first, &params, folder, begun);
+            }
+            Input::Apart(apart) => {
+                let (first, params, made) = *apart;
+                self.apart(first, &params, made);
             }
             Input::Finished { phone, id, answer } => self.answer(&phone, &id, answer),
             Input::HandedOver {
@@ -2152,7 +2173,14 @@ impl Hub {
                     }
                     let folders: Vec<_> = folders
                         .iter()
-                        .map(|folder| json!({"path":folder,"name":session::folder_name(folder)}))
+                        .map(|folder| {
+                            let mut row =
+                                json!({"path":folder,"name":session::folder_name(folder)});
+                            if repository::has_git(folder) {
+                                row["new_worktree"] = json!(true);
+                            }
+                            row
+                        })
                         .collect();
                     Ok(json!({
                         "protocol":1,"instance":instance,"label":label,"aiReview":true,
@@ -2517,6 +2545,12 @@ impl Hub {
             Some("auto") if params["verified"] == true => Some(Mode::Auto),
             _ => return Some(Err(("invalid", "this mode cannot be chosen".into()))),
         };
+        let Some(apart) = params["worktree"]
+            .as_bool()
+            .or(params["worktree"].is_null().then_some(false))
+        else {
+            return Some(Err(("invalid", "say whether to make a worktree".into())));
+        };
         // Only folders this Mac already uses with pi-rs.
         let folder = match self.known_folder(params) {
             Ok(folder) => folder,
@@ -2528,7 +2562,54 @@ impl Hub {
             text: text.to_owned(),
             model,
             mode,
+            worktree: None,
         };
+        if apart {
+            if !repository::has_git(&folder) {
+                return Some(Err(("invalid", "this folder has no Git repository".into())));
+            }
+            let (inputs, params) = (self.inputs.clone(), params.clone());
+            tokio::spawn(async move {
+                let made = worktree::add(&folder).await;
+                let _ = inputs.send(Input::Apart(Box::new((first, params, made))));
+            });
+            return None;
+        }
+        self.start(first, params, folder);
+        None
+    }
+
+    /// The worktree is there, so the session can start in it.
+    fn apart(
+        &mut self,
+        mut first: FirstMessage,
+        params: &Value,
+        made: std::result::Result<Worktree, String>,
+    ) {
+        let made = match made {
+            Ok(made) => made,
+            Err(reason) => {
+                let reason = format!("no worktree was made: {reason}");
+                return self.refuse(first, ("failed", reason));
+            }
+        };
+        let folder = made.folder.clone();
+        first.worktree = Some(made);
+        // The phone may have been removed while it waited.
+        let known = |host: &Host| host.client(&first.phone).is_some();
+        if !self.host.as_ref().is_some_and(known) {
+            return discard(first.worktree);
+        }
+        self.start(first, params, folder);
+    }
+
+    /// Tell the phone that its session did not start.
+    fn refuse(&mut self, first: FirstMessage, error: (&'static str, String)) {
+        discard(first.worktree);
+        self.answer(&first.phone, &first.id, Err(error));
+    }
+
+    fn start(&mut self, first: FirstMessage, params: &Value, folder: PathBuf) {
         let agent = first
             .model
             .as_ref()
@@ -2537,7 +2618,10 @@ impl Hub {
             // It names the conversation itself, so that comes first.
             let program = match self.programs.path(agent) {
                 Ok(program) => program.to_owned(),
-                Err(error) => return Some(Err(("failed", error.to_string()))),
+                Err(error) => {
+                    let error = error.to_string();
+                    return self.refuse(first, ("failed", error));
+                }
             };
             let (inputs, params) = (self.inputs.clone(), params.clone());
             let roots = self.catalog.roots.clone();
@@ -2546,16 +2630,15 @@ impl Hub {
                 let begun = roots.begin(agent, &program, &folder, model).await;
                 let _ = inputs.send(Input::Begun(Box::new((first, params, folder, begun))));
             });
-            return None;
+            return;
         }
         let session = uuid::Uuid::new_v4().to_string();
         let start = Start::New(first.model.as_ref());
         let sender = match self.spawn(&session, &folder, start, agent) {
             Ok(sender) => sender,
-            Err(error) => return Some(Err(("failed", error.to_string()))),
+            Err(error) => return self.refuse(first, ("failed", error.to_string())),
         };
         self.created(session, folder, params, sender, agent, first);
-        None
     }
 
     /// An agent told how it names the new conversation, or why it cannot start.
@@ -2568,7 +2651,7 @@ impl Hub {
     ) {
         let known = |host: &Host| host.client(&first.phone).is_some();
         if !self.host.as_ref().is_some_and(known) {
-            return;
+            return discard(first.worktree);
         }
         match begun {
             Ok(begun) => {
@@ -2576,10 +2659,7 @@ impl Hub {
                 let sender = begun.drive(self.lines(&session));
                 self.created(session, folder, params, sender, Some(agent), first);
             }
-            Err(reason) => {
-                let (phone, id) = (first.phone, first.id);
-                self.answer(&phone, &id, Err(("failed", reason)));
-            }
+            Err(reason) => self.refuse(first, ("failed", reason)),
         }
     }
 
@@ -2604,6 +2684,11 @@ impl Hub {
                 ..Live::new(session.clone(), PathBuf::new(), folder)
             },
         );
+        if first.worktree.as_ref().is_some_and(|made| made.stale)
+            && let Some(live) = self.sessions.get_mut(&session)
+        {
+            live.transcript.notice("info", STALE_WORKTREE);
+        }
         self.ask_child(&session, None, json!({"type":"get_state"}));
         // The first message waits until the session's file is known to ask.
         self.starting.insert(session, first);
@@ -2993,6 +3078,7 @@ impl Hub {
                     text: text.to_owned(),
                     model: Some(model),
                     mode: None,
+                    worktree: None,
                 },
             );
             self.ask_child(session, None, json!({"type":"get_state"}));
@@ -3465,8 +3551,8 @@ impl Hub {
             .extract_if(|_, request| request.session == session)
             .map(|(_, request)| request)
             .collect();
-        if let Some(FirstMessage { phone, id, .. }) = self.starting.remove(session) {
-            self.answer(&phone, &id, Err(("failed", reason.to_owned())));
+        if let Some(first) = self.starting.remove(session) {
+            self.refuse(first, ("failed", reason.to_owned()));
         }
         for request in lost {
             let answer = Err(("failed", reason.to_owned()));
@@ -3489,15 +3575,13 @@ impl Hub {
                     if !live.running {
                         live.driver = Driver::Closing;
                     }
-                    self.answer(
-                        &first.phone,
-                        &first.id,
-                        Err((
+                    return self.refuse(
+                        first,
+                        (
                             "model_unavailable",
                             "pi did not confirm the requested model".into(),
-                        )),
+                        ),
                     );
-                    return;
                 }
                 // The phone started it. A terminal may open it later.
                 let ready = match value["data"]["sessionFile"].as_str() {
@@ -3528,7 +3612,7 @@ impl Hub {
                         Some((&first.phone, &first.id)),
                         json!({"type":"prompt","message":first.text}),
                     ),
-                    Err(error) => self.answer(&first.phone, &first.id, Err(("failed", error))),
+                    Err(error) => self.refuse(first, ("failed", error)),
                 }
             }
             return;
@@ -5640,6 +5724,7 @@ else:
                 text: "run cargo test".into(),
                 model: None,
                 mode: None,
+                worktree: None,
             },
         );
         world.hub.child_answered(
@@ -5677,6 +5762,7 @@ else:
                     text: "hi".into(),
                     model: None,
                     mode: Some(mode),
+                    worktree: None,
                 },
             );
             assert!(rx.try_recv().is_err());
@@ -6887,6 +6973,69 @@ done
         assert!(args.contains("--permission-mode=default"));
         // Nobody answered the trust question for this folder.
         assert!(args.contains("--setting-sources=user"));
+    }
+
+    /// What `hello` says about a new worktree for the first folder.
+    async fn offered(world: &mut World, owner: &TestPhone) -> Value {
+        let hello = json!({"id":"hello","method":"hello","params":{"protocol":1}});
+        world.hub.request(1, &owner.key, &hello);
+        loop {
+            let input = world._inputs.recv().await.unwrap();
+            if let Input::Finished { id, answer, .. } = input
+                && id == "hello"
+            {
+                return answer.unwrap()["folders"][0]["new_worktree"].clone();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_starts_a_session_in_a_new_worktree() {
+        let owner = phone();
+        let (mut world, folder, _) = with_claude(&owner);
+        let create = |folder: &Path| {
+            json!({"folder":folder,"provider":claude::PROVIDER,"id":"opus","worktree":true,
+                "aiReview":true,"mode":"confirm","text":"Write it"})
+        };
+        let method = "session.createWithModel";
+        assert!(offered(&mut world, &owner).await.is_null());
+        let answer = world.asks(&owner, "1", method, create(&folder)).await;
+        assert_eq!(
+            answer["error"]["message"],
+            "this folder has no Git repository"
+        );
+
+        let app = crate::worktree::tests::clone(folder.parent().unwrap());
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::rename(app, &folder).unwrap();
+        let made =
+            || std::fs::read_dir(folder.join(".claude/worktrees")).map_or(0, Iterator::count);
+        assert_eq!(offered(&mut world, &owner).await, true);
+
+        // One that could not start leaves nothing behind but the ignore file.
+        let program = world.hub.programs.claude.clone().unwrap();
+        let works = std::fs::read(&program).unwrap();
+        std::fs::write(&program, "#!/bin/sh\necho 'No disk' >&2\n").unwrap();
+        let answer = world.asks(&owner, "2", method, create(&folder)).await;
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("No disk")
+        );
+        world
+            .until("the end of the worktree", |_| made() == 1)
+            .await;
+
+        std::fs::write(&program, works).unwrap();
+        let answer = world.asks(&owner, "3", method, create(&folder)).await;
+        let session = answer["result"]["session"].as_str().unwrap();
+        let live = &world.hub.sessions[session];
+        assert!(live.folder.starts_with(folder.join(".claude/worktrees")));
+        assert_eq!(live.summary()["worktree"], true);
+        let text = std::fs::read_to_string(live.folder.join("src/a.txt")).unwrap();
+        assert_eq!(text, "new");
+        assert_eq!(made(), 2);
     }
 
     /// Opening a long conversation on a busy computer can outlast every other

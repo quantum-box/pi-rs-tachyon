@@ -164,6 +164,16 @@ not with its login in another one.
 - The list shows the 50 newest conversations of the CLI. Those of the
   Antigravity app and IDE are kept elsewhere and do not appear.
 
+## Start in a new worktree
+
+When the chosen folder belongs to a Git repository, the app can start the
+conversation in a new worktree, so it does not mix with what you have open. The
+Mac fetches the newest commit of the default branch and makes the worktree in
+`.claude/worktrees/task-…` of the repository, on a branch of the same name. Your
+own folder and branch stay as they are. Uncommitted changes and files that Git
+ignores, such as `.env`, are not copied. Worktrees stay until you remove them:
+`git worktree remove .claude/worktrees/task-…`.
+
 ## Archive or delete a conversation
 
 Press and hold a conversation in the app's Workspace list. Archiving hides it

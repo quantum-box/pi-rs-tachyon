@@ -203,12 +203,12 @@ person to check.
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name"}],"model_selection":true,"mode_selection":true,"session_archive":true,"join":true,"workspace_vm":bool}` |
+| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name","new_worktree"?}],"model_selection":true,"mode_selection":true,"session_archive":true,"join":true,"workspace_vm":bool}` |
 | `sessions.list` | `{"archived"?:bool}` | `{"sessions":[Session]}`, newest first, at most 100; only archived ones with `archived: true`, only the others without |
 | `session.open` | `{"session","epoch"?,"after"?}` | see below |
 | `session.close` | `{"session"}` | `{}` |
-| `session.create` | `{"folder","text","aiReview":true,"mode"?,"verified"?}` | `{"session":"<session id>"}`; `folder` is a `path` from `hello` |
-| `session.createWithModel` | `{"folder","text","provider","id","aiReview":true,"mode"?,"verified"?}` | As above, after the child confirms the model |
+| `session.create` | `{"folder","text","aiReview":true,"mode"?,"verified"?,"worktree"?}` | `{"session":"<session id>"}`; `folder` is a `path` from `hello` |
+| `session.createWithModel` | `{"folder","text","provider","id","aiReview":true,"mode"?,"verified"?,"worktree"?}` | As above, after the child confirms the model |
 | `session.prompt` | `{"session","text","aiReview":true}` | `{"queued":bool}`; while a turn runs the text steers it |
 | `session.promptWithModel` | `{"session","text","provider","id","aiReview":true}` | As above, requiring the current model to match |
 | `session.abort` | `{"session"}` | `{}` |
@@ -238,6 +238,18 @@ The optional `mode_selection` flag allows `mode` (`ai`, `auto` or `confirm`)
 in both ways to create. The Mac applies it before the first message. `auto`
 needs `verified: true`. Without `mode` the session starts in AI review. A Mac
 without the flag ignores `mode`, so the phone must not offer the choice there.
+
+A folder with `"new_worktree":true`, since 0.9.9, takes `"worktree":true` in both
+ways to create. The Mac then makes a worktree of its repository in
+`.claude/worktrees/task-<8 hex>`, on a new branch of that name, and the session
+works there. It starts from the newest commit of the remote's default branch,
+fetched at that moment, or from `HEAD` without a remote. Changes that are not
+committed in the chosen folder are not in it, nor are files that Git ignores.
+If the remote does not answer, the session starts from what was fetched before
+and says so in a `notice`. The answer can take two minutes. If the session does
+not start, the worktree and its branch are removed again. Otherwise they stay,
+also when the session is deleted. A Mac without the flag ignores `worktree`, so
+the phone must not offer it there.
 
 The optional `session_archive` flag allows `session.archive`, `session.delete`
 and the `archived` parameter of `sessions.list`. Archiving only changes the
