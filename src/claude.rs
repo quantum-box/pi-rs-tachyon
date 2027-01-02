@@ -149,6 +149,17 @@ pub(crate) fn spawn(
             command.arg(format!("--session-id={id}"));
             model
         }
+        Start::Fork(from, name, model) => {
+            command.args([
+                &format!("--resume={from}"),
+                "--fork-session",
+                &format!("--session-id={id}"),
+            ]);
+            if let Some(name) = name {
+                command.arg(format!("--name={name}"));
+            }
+            model
+        }
     };
     if let Some(model) = model.filter(|model| model.id != DEFAULT_MODEL) {
         command.arg(format!("--model={}", model.id));
@@ -998,8 +1009,24 @@ pub(crate) fn delete(path: &Path) -> std::io::Result<()> {
 /// The conversations that a running Claude Code has open, and whether it is
 /// at work. Two of them on one file would mix their turns.
 pub(crate) fn open_sessions(root: &Path) -> HashMap<String, bool> {
+    processes(root)
+        .into_iter()
+        .map(|(id, status)| (id, status == "busy"))
+        .collect()
+}
+
+/// Whether it works on this conversation or asks something there. A copy made
+/// now would begin in the middle of a turn.
+pub(crate) fn in_turn(root: &Path, id: &str) -> bool {
+    processes(root)
+        .iter()
+        .any(|(open, status)| open == id && matches!(status.as_str(), "busy" | "waiting"))
+}
+
+/// The conversation of each running Claude Code, and what it says it does.
+fn processes(root: &Path) -> Vec<(String, String)> {
     if root.as_os_str().is_empty() {
-        return HashMap::new();
+        return Vec::new();
     }
     std::fs::read_dir(root.join("sessions"))
         .into_iter()
@@ -1015,7 +1042,7 @@ pub(crate) fn open_sessions(root: &Path) -> HashMap<String, bool> {
             alive.then(|| {
                 Some((
                     state["sessionId"].as_str()?.to_owned(),
-                    state["status"] == "busy",
+                    state["status"].as_str().unwrap_or_default().to_owned(),
                 ))
             })?
         })
