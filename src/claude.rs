@@ -598,6 +598,47 @@ fn added(text: &str) -> bool {
     .any(|start| text.starts_with(start))
 }
 
+/// The request itself, out of what a project of Claude wraps around it when the
+/// work goes on here: `<wake …><project …><message trigger="true" …>request</message>…`,
+/// with earlier messages in front, or a `<relay …>` whose note is the request.
+fn request(text: String) -> String {
+    let start = text.trim_start();
+    let body = if start.starts_with("<wake ") {
+        start.rmatch_indices("<message ").find_map(|(at, _)| {
+            let (tag, rest) = start[at..].split_once('>')?;
+            tag.contains(" trigger=\"true\"")
+                .then_some(rest)?
+                .split_once("</message>")
+        })
+    } else if start.starts_with("<relay ") {
+        start
+            .split_once("<note>")
+            .and_then(|(_, rest)| rest.split_once("</note>"))
+    } else {
+        None
+    };
+    let Some(body) = body
+        .map(|(body, _)| body.trim())
+        .filter(|body| !body.is_empty())
+    else {
+        return text;
+    };
+    [
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#34;", "\""),
+        ("&apos;", "'"),
+        ("&#39;", "'"),
+        // Last, so that nothing is turned twice.
+        ("&amp;", "&"),
+    ]
+    .iter()
+    .fold(body.to_owned(), |body, (mark, sign)| {
+        body.replace(mark, sign)
+    })
+}
+
 impl Reader {
     /// `writing` names the text whose start was already streamed.
     fn message(&mut self, line: &Value, writing: &mut Option<Uuid>) -> Vec<Step> {
@@ -660,7 +701,7 @@ impl Reader {
         };
         if !said.trim().is_empty() {
             steps.push(Step::from(Event::User {
-                content: said,
+                content: request(said),
                 input_id: None,
             }));
         }
@@ -804,7 +845,7 @@ impl Stored {
                     return Vec::new();
                 }
                 vec![Step::from(Event::User {
-                    content: text,
+                    content: request(text),
                     input_id: None,
                 })]
             }
@@ -1380,6 +1421,37 @@ mod tests {
         assert!(owns(root.path(), &path) && !owns(Path::new(""), &path));
         assert_eq!(files(root.path()), std::slice::from_ref(&path));
         assert_eq!(locate(root.path(), ID), Some(path));
+    }
+
+    #[test]
+    fn work_from_a_project_is_named_after_its_request() {
+        let wake = "<wake reason=\"mention\" current-time=\"2027-01-01T00:00:00Z\">\n  \
+            <project id=\"p\" type=\"project\">\n    <thread ts=\"t\">\n      \
+            <message from=\"human\" id=\"1\">Before</message>\n      \
+            <message trigger=\"true\" from=\"human\" id=\"2\">Show &#34;a &amp;lt; b&#34;\nplease</message>\n    \
+            </thread>\n  </project>\n</wake>\n<system-note>Later</system-note>";
+        let (_root, path) = stored(&[said("a", None, wake)]);
+        assert_eq!(
+            peek(&path).unwrap().title.as_deref(),
+            Some("Show \"a &lt; b\"")
+        );
+        let (_, steps) = Stored::open(&path).unwrap();
+        let transcript = Transcript::from_steps(steps);
+        assert_eq!(transcript.title.as_deref(), Some("Show \"a &lt; b\""));
+        assert_eq!(
+            transcript.snapshot()[0]["text"],
+            "Show \"a &lt; b\"\nplease"
+        );
+        let relay = "<relay from=\"x\" session=\"s\">\n<note>\n Look </note>\n</relay>";
+        assert_eq!(request(relay.into()), "Look");
+        // What a person wrote stays, and so does a form that is not known.
+        for text in [
+            "Why <message trigger=\"true\">this</message>?",
+            "<wake reason=\"mention\"><message id=\"1\">No</message></wake>",
+            "<wake reason=\"mention\"><message trigger=\"true\"></message></wake>",
+        ] {
+            assert_eq!(request(text.into()), text);
+        }
     }
 
     #[test]
