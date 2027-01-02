@@ -2381,11 +2381,13 @@ impl Hub {
             Ok(program) => program.to_owned(),
             Err(error) => return Some(Some(Err(("failed", error.to_string())))),
         };
-        let (folder, text) = (live.folder.clone(), text.to_owned());
+        let (folder, file) = (live.folder.clone(), live.path.clone());
+        let text = text.to_owned();
         let (inputs, session) = (self.inputs.clone(), session.to_owned());
         let (phone, id) = (phone.to_owned(), id.clone());
         tokio::spawn(async move {
-            let result = codex::hand_over(&program, &folder, &session, &text, ACCEPTING).await;
+            let result =
+                codex::hand_over(&program, &folder, &session, &file, &text, ACCEPTING).await;
             let _ = inputs.send(Input::HandedOver {
                 session,
                 phone,
@@ -6532,7 +6534,12 @@ while read -r line; do
     *'"method":"account/read"'*) answer '{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}';;
     *'"method":"model/list"'*) answer '{"data":[{"model":"gpt","displayName":"GPT"},{"model":"old","hidden":true}]}';;
     *'"method":"config/read"'*) answer '{"config":{"mcp_servers":{"mail":{}}}}';;
-    *'"method":"thread/queue/add"'*) answer '{"queuedSubmission":{"id":"q"}}';;
+    *'"method":"thread/queue/add"'*)
+      own=$(printf '%s\n' "$line" | sed 's/.*"clientUserMessageId":"\([^"]*\)".*/\1/')
+      if [ -e "$here/takes" ] && [ ! -e "$here/removes" ]; then
+        for file in "$here"/codex-home/sessions/*/*/*/*; do echo '{"client_id":"'$own'"}' >> "$file"; done
+      fi
+      answer '{"queuedSubmission":{"id":"q"}}';;
     *'"method":"thread/queue/list"'*)
       if [ -e "$here/takes" ]; then answer '{"data":[],"nextCursor":null}'; else answer '{"data":[{"id":"q"}],"nextCursor":null}'; fi;;
     *'"method":"thread/queue/delete"'*)
@@ -6710,6 +6717,12 @@ done
         world.hub.follow_agents(std::slice::from_ref(&id));
         let live = &world.hub.sessions[&id];
         assert!(live.handed.is_none() && !live.notices.for_phone);
+        // Somebody removed it from the queue at the computer.
+        std::fs::write(base.join("removes"), "").unwrap();
+        let refused = world
+            .asks(&owner, "6", "session.prompt", prompt.clone())
+            .await;
+        assert_eq!(refused["error"]["code"], "failed", "{refused}");
 
         let model = json!({"session":id,"provider":codex::PROVIDER,"id":"other"});
         let refused = world.asks(&owner, "4", "session.model", model).await;

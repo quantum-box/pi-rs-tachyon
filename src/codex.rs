@@ -235,23 +235,45 @@ pub(crate) async fn begin(
 /// Give a message to the Codex at the computer that has the conversation open.
 /// It runs there, with the settings and the approvals of that Codex. What
 /// nobody accepts within `patience` is taken back: it must not run at some
-/// later time. Codex looks every ten seconds.
+/// later time. Codex looks every ten seconds. `file` is the conversation's.
 pub(crate) async fn hand_over(
     program: &Path,
     folder: &Path,
     id: &str,
+    file: &Path,
     text: &str,
     patience: Duration,
 ) -> std::result::Result<(), String> {
+    let length = file.metadata().map_or(0, |file| file.len());
+    let own = Uuid::new_v4().to_string();
     let mut process = launch(program, folder).map_err(|error| error.to_string())?;
-    let accepted = queue(&mut process, id, text, patience).await;
+    let accepted = queue(&mut process, id, &own, text, patience).await;
     process.end().await;
-    accepted
+    accepted?;
+    // The person can also remove it from the queue at the computer.
+    for _ in 0..10 {
+        if says(file, length, &own).unwrap_or_default() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Err(UNCERTAIN.into())
+}
+
+/// Whether what was added to a file after `length` holds this text.
+fn says(file: &Path, length: u64, text: &str) -> std::io::Result<bool> {
+    use std::io::{Read, Seek};
+    let mut file = std::fs::File::open(file)?;
+    file.seek(std::io::SeekFrom::Start(length))?;
+    let mut added = Vec::new();
+    file.read_to_end(&mut added)?;
+    Ok(String::from_utf8_lossy(&added).contains(text))
 }
 
 async fn queue(
     process: &mut Process,
     id: &str,
+    own: &str,
     text: &str,
     patience: Duration,
 ) -> std::result::Result<(), String> {
@@ -272,7 +294,7 @@ async fn queue(
         "thread/queue/add",
         json!({
             "threadId":id,
-            "clientUserMessageId":Uuid::new_v4().to_string(),
+            "clientUserMessageId":own,
             "input":[{"type":"text","text":text}]
         }),
     );
@@ -299,7 +321,7 @@ async fn accepted(
         }
     })
     .await;
-    // Only this answer is certain: what is no longer there was accepted.
+    // Only this answer is certain: what is no longer there cannot run later.
     let removed = process.call(
         "thread/queue/delete",
         json!({"threadId":id,"queuedSubmissionId":queued}),
@@ -1707,16 +1729,25 @@ mod tests {
         .unwrap();
         ended(&mut open).await;
         let since = std::time::Instant::now();
-        hand_over(program, folder.path(), &id, asked, Duration::from_secs(25))
+        let file = Path::new(started["thread"]["path"].as_str().unwrap());
+        let patience = Duration::from_secs(25);
+        hand_over(program, folder.path(), &id, file, asked, patience)
             .await
             .unwrap();
         eprintln!("accepted after {:?}", since.elapsed());
         ended(&mut open).await;
         // Nobody has it open any more.
         open.end().await;
-        let refused = hand_over(program, folder.path(), &id, asked, Duration::from_secs(1));
+        let refused = hand_over(
+            program,
+            folder.path(),
+            &id,
+            file,
+            asked,
+            Duration::from_secs(1),
+        );
         refused.await.unwrap_err();
-        let (file, last) = (started["thread"]["path"].as_str().unwrap(), "task_complete");
+        let last = "task_complete";
         let stored = std::fs::read_to_string(file).unwrap();
         assert_eq!(stored.matches(&format!("\"type\":\"{last}\"")).count(), 2);
         delete(program, &id).unwrap();
