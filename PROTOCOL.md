@@ -269,12 +269,17 @@ looks every 30 seconds while a phone is connected.
   `app` (`{"server"}`) when the result has a page
 - `notice`: `text`, `level` (`info`, `error`)
 
-`Approval` is `{"id","tool","title","detail","diff":text|null,"folder","complete":bool,"can_allow_session":bool,"expires_at":ms}`.
+`Approval` is `{"id","tool","title","detail","diff":text|null,"folder","complete":bool,"can_allow_session":bool,"reason":text|null,"expires_at":ms}`.
 `detail` is the full command or arguments. When `complete` is false the Mac
 could not send all of it and refuses `allow_*`; only `deny` works.
-`can_allow_session` is true only for an `edit` or `write` inside the session's
+`reason` is why the agent wants it, in the agent's own words. It is not checked:
+show it as the agent's words, and never in place of `detail`.
+`can_allow_session` is true for an `edit` or `write` inside the session's
 folder. Links are followed, and Git's own `.git` directory does not count as
-inside. `allow_session` covers later changes of that kind and nothing else.
+inside. `allow_session` then covers later changes of that kind and nothing else.
+It is also true for a command of Codex that asks for nothing beyond the command
+itself. `allow_session` then covers exactly the same command in the same folder,
+until the Codex process of this conversation ends.
 
 A message that starts with a `/` command is refused with `invalid`: an
 extension's command runs its own code, which no approval covers. Paths and

@@ -99,6 +99,9 @@ app-server sign-in [for commercial or hosted services](https://learn.chatgpt.com
   more, and the tools of MCP servers and apps ask. The model itself requests
   that approval. A small one may instead report that it could not write; tell it
   to request approval then.
+- A question shows Codex's reason. "Allow for this session" on a command covers
+  exactly that command in that folder, until Codex ends, which it does after
+  some idle time. The phone cannot add a permanent rule.
 - **Commands that you always allowed in Codex** (`~/.codex/rules`) run outside
   the sandbox without asking on the phone too. Codex offers no way to turn
   these rules off for one conversation. Remove the ones that are too broad.

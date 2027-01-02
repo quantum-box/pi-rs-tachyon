@@ -23,7 +23,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use uuid::Uuid;
 
-use crate::agent::Peek;
+use crate::agent::{Agent, Peek};
 use crate::hub::DIALOG_TITLE;
 use crate::models::Choice;
 use crate::session::{NEVER_STARTED, Start};
@@ -492,8 +492,14 @@ fn failure(result: &Value) -> String {
         .filter(|text| !text.trim().is_empty())
         .or_else(|| result["errors"].get(0)?.as_str())
         .unwrap_or("Claude Code could not finish this run.");
-    if text.contains("/login") || text.contains("Not logged in") {
-        return format!("{text}\nSign in to Claude Code on the computer: claude auth login");
+    explained(text)
+}
+
+/// Claude Code's words for a failure, or what helps when it is not signed in.
+fn explained(text: &str) -> String {
+    let signed_out = ["/login", "Not logged in", "Failed to authenticate"];
+    if signed_out.iter().any(|sign| text.contains(sign)) {
+        return Agent::Claude.login().into();
     }
     text.to_owned()
 }
@@ -779,7 +785,7 @@ impl Stored {
             Some("assistant") if line["message"]["model"] == SYNTHETIC => {
                 let text = block_text(&line["message"]["content"]);
                 if line["isApiErrorMessage"] == true {
-                    vec![Step::Notice("error", text)]
+                    vec![Step::Notice("error", explained(&text))]
                 } else {
                     Vec::new()
                 }
@@ -1291,14 +1297,10 @@ mod tests {
         ask(&mut worker, prompt);
         let out = hear(
             &mut worker,
-            json!({"type":"result","is_error":true,"result":"Not logged in · Please run /login"}),
+            json!({"type":"result","is_error":true,"result":
+                "Failed to authenticate: OAuth session expired and could not be refreshed"}),
         );
-        assert!(
-            out.hub[0]["message"]
-                .as_str()
-                .unwrap()
-                .ends_with("claude auth login")
-        );
+        assert_eq!(out.hub[0]["message"], Agent::Claude.login());
         assert_eq!(out.hub[1]["success"], false);
     }
 
