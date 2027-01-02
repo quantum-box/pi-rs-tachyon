@@ -47,6 +47,15 @@ impl Host {
         self.id.is_some() && self.id == self.shared_with_bots
     }
 
+    /// Forget the other phones. Sharing ends with the last one: whoever pairs
+    /// later decides again.
+    pub fn keep_clients(&mut self, keep: impl FnMut(&Client) -> bool) {
+        self.clients.retain(keep);
+        if self.clients.is_empty() {
+            self.shared_with_bots = None;
+        }
+    }
+
     pub fn private(&self) -> Result<[u8; 32]> {
         crate::cipher::parse_key(&self.private_key)
             .ok_or_else(|| Error::Config("the remote device key is damaged".into()))
@@ -163,6 +172,24 @@ pub(crate) fn prepare(directory: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_the_last_phone_ends_sharing_with_bots() {
+        let mut host = Host::new("Mac".into(), "tn".into()).unwrap();
+        host.id = Some("rh".into());
+        host.shared_with_bots = host.id.clone();
+        host.clients = ["a", "b"]
+            .map(|id| Client {
+                id: id.into(),
+                label: "iPhone".into(),
+                public_key: id.into(),
+            })
+            .into();
+        host.keep_clients(|client| client.id != "a");
+        assert!(host.shares_with_bots());
+        host.keep_clients(|client| client.id != "b");
+        assert!(host.clients.is_empty() && !host.shares_with_bots());
+    }
 
     #[test]
     fn the_key_file_is_private_and_round_trips() {

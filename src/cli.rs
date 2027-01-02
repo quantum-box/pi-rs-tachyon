@@ -303,7 +303,7 @@ async fn remove(phone: &str) -> Result<()> {
         ));
     }
     // This Mac's list decides, so removal works without the network.
-    host.clients.retain(|client| client.id != phone);
+    host.keep_clients(|client| client.id != phone);
     store::save(&directory, &host)?;
     let reloading = tokio::task::block_in_place(|| exchange(&json!({"type":"reload"})));
     println!("Removed. This phone can no longer use this computer.");

@@ -722,18 +722,13 @@ impl Hub {
         let Some(host) = &mut self.host else { return };
         let before = host.clients.len();
         match keys {
-            Some(keys) => host
-                .clients
-                .retain(|client| keys.contains(&client.public_key)),
+            Some(keys) => host.keep_clients(|client| keys.contains(&client.public_key)),
             None => {
-                host.clients.clear();
+                host.keep_clients(|_| false);
                 host.id = None;
             }
         }
         if host.clients.len() != before || host.id.is_none() {
-            if host.clients.is_empty() {
-                host.shared_with_bots = None;
-            }
             self.save();
             self.drop_unknown_phones();
             self.update_wanted();
