@@ -46,12 +46,7 @@ fn look(folder: &Path, home: Option<&Path>) -> Place {
             worktree: made,
         };
     }
-    let git = start
-        .ancestors()
-        // Settings kept in a repository of the home folder say nothing about the projects in it.
-        .take_while(|parent| *parent == start || Some(*parent) != home)
-        .map(|parent| parent.join(".git"))
-        .find(|git| git.exists());
+    let git = git_of(start, home);
     // Codex can leave the files of a worktree without what ties them to Git.
     if git.is_none() && made {
         return Place {
@@ -69,6 +64,22 @@ fn look(folder: &Path, home: Option<&Path>) -> Place {
         name: Some(remote.unwrap_or_default()),
         worktree: made || shared.is_some_and(|(_, worktree)| worktree),
     }
+}
+
+/// What ties the folder to Git.
+fn git_of(folder: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    folder
+        .ancestors()
+        // Settings kept in a repository of the home folder say nothing about the projects in it.
+        .take_while(|parent| *parent == folder || Some(*parent) != home)
+        .map(|parent| parent.join(".git"))
+        .find(|git| git.exists())
+}
+
+/// Whether a new worktree can be made from this folder.
+pub(crate) fn has_git(folder: &Path) -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    git_of(folder, home.as_deref()).is_some()
 }
 
 /// Whether the path is one that Claude Code or Codex gives to a worktree, and

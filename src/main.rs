@@ -65,6 +65,7 @@ mod store;
 mod transcript;
 #[cfg(unix)]
 mod workspace;
+mod worktree;
 
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
