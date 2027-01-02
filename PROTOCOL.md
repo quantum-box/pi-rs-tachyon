@@ -239,7 +239,7 @@ in both ways to create. The Mac applies it before the first message. `auto`
 needs `verified: true`. Without `mode` the session starts in AI review. A Mac
 without the flag ignores `mode`, so the phone must not offer the choice there.
 
-A folder with `"new_worktree":true`, since 0.9.9, takes `"worktree":true` in both
+A folder with `"new_worktree":true`, since 0.9.10, takes `"worktree":true` in both
 ways to create. The Mac then makes a worktree of its repository in
 `.claude/worktrees/task-<8 hex>`, on a new branch of that name, and the session
 works there. It starts from the newest commit of the remote's default branch,
