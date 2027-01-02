@@ -209,7 +209,7 @@ person to check.
 | `session.close` | `{"session"}` | `{}` |
 | `session.create` | `{"folder","text","aiReview":true,"mode"?,"verified"?,"worktree"?}` | `{"session":"<session id>"}`; `folder` is a `path` from `hello` |
 | `session.createWithModel` | `{"folder","text","provider","id","aiReview":true,"mode"?,"verified"?,"worktree"?}` | As above, after the child confirms the model |
-| `session.prompt` | `{"session","text","aiReview":true}` | `{"queued":bool}`; while a turn runs the text steers it |
+| `session.prompt` | `{"session","text","aiReview":true,"fork"?}` | `{"session","queued":bool}`; while a turn runs the text steers it |
 | `session.promptWithModel` | `{"session","text","provider","id","aiReview":true}` | As above, requiring the current model to match |
 | `session.abort` | `{"session"}` | `{}` |
 | `models.list` | `{"session"}` | `{"models":[{"provider","id","name"}],"current":{"provider","id"},"signed_in":bool}` |
@@ -305,6 +305,14 @@ its own model and permissions: `session.prompt` answers once it accepted one,
 which takes up to half a minute, or with `failed` after the message was
 withdrawn. While it works, `session.prompt` is refused with `busy`.
 `session.model` is refused with `failed`.
+
+Since 0.9.9 `session.prompt` and `session.promptWithModel` take `"fork":true`
+from a phone that can change to another session. If Claude Code has the
+conversation open, the message then starts a copy with the same model and mode,
+and the answer's `session` is the copy. The phone opens it. In all other cases
+`session` is the one it asked for. While Claude Code works there or waits for an
+answer, this is refused with `busy`. Without `fork` the message is refused with
+`failed` as before.
 
 Codex can change several files in one step. The approval and the item then have
 the tool `apply_patch`, with all paths and the whole diff. Access to a host asks
