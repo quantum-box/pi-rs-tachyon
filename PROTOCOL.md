@@ -197,13 +197,18 @@ resumes with the verified provider and model and checks the worker's state.
 It does not send the prompt if the account is missing or the selected
 provider or model changed. Keep the draft on the phone for the user to retry.
 
-`Session` is `{"id","title","folder","folder_name","updated_at":ms,"state":"idle"|"running"|"waiting","in_terminal":bool,"repository"?,"bot"?,"agent"?}`.
+`Session` is `{"id","title","folder","folder_name","updated_at":ms,"state":"idle"|"running"|"waiting","in_terminal":bool,"repository"?,"worktree"?,"bot"?,"agent"?}`.
 
 `repository` lets a phone put the work on one repository together, whichever
 folder or computer it runs in. It is `owner/name` on GitHub and `host/path`
 elsewhere, from the remote `origin` or else the first one. It is empty when the
-folder has none, and absent when the folder is gone or the computer runs a
-version before 0.6.7.
+folder has none, and absent when it cannot be told, as when the folder is gone,
+or the computer runs a version before 0.6.7.
+
+`worktree` is `true` for work in a worktree of the repository and missing
+otherwise, and before 0.9.5. Such folders have random names, so `folder_name`
+is then the repository's name where it is known. A worktree that Claude Code
+made keeps its repository after it is removed.
 
 `bot` is there for work that a Tachyon Bot asked this Mac to do with
 `tachyon worker own`. It is
