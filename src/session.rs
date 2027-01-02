@@ -405,7 +405,20 @@ pub(crate) fn summary(
         "updated_at":updated,"state":state,"in_terminal":in_terminal
     });
     // Left out when it cannot be told, which is not the same as having none.
-    if let Some(repository) = repository::of(folder) {
+    let place = repository::of(folder);
+    if place.worktree {
+        summary["worktree"] = json!(true);
+        // The name of its folder says nothing to a person.
+        if let Some(name) = place
+            .name
+            .as_deref()
+            .and_then(|name| name.rsplit('/').next())
+            && !name.is_empty()
+        {
+            summary["folder_name"] = json!(name);
+        }
+    }
+    if let Some(repository) = place.name {
         summary["repository"] = json!(repository);
     }
     if let Some(bot) = bot {
