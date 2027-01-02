@@ -12,6 +12,9 @@ pub(crate) struct Client {
     pub id: String,
     pub label: String,
     pub public_key: String,
+    /// The app on this computer, which came in without a code.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub this_computer: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -27,6 +30,9 @@ pub(crate) struct Host {
     /// A new registration starts without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_with_bots: Option<String>,
+    /// The owner removed the app on this computer. It needs a code again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuses_this_computer: bool,
 }
 
 impl Host {
@@ -40,6 +46,7 @@ impl Host {
             public_key: crate::cipher::hex(&pair.public),
             clients: Vec::new(),
             shared_with_bots: None,
+            refuses_this_computer: false,
         })
     }
 
@@ -183,6 +190,7 @@ mod tests {
                 id: id.into(),
                 label: "iPhone".into(),
                 public_key: id.into(),
+                this_computer: false,
             })
             .into();
         host.keep_clients(|client| client.id != "a");
@@ -201,6 +209,7 @@ mod tests {
             id: "rhp_1".into(),
             label: "iPhone".into(),
             public_key: "a".repeat(64),
+            this_computer: false,
         });
         save(&directory, &host).unwrap();
         let read = load(&directory).unwrap().unwrap();

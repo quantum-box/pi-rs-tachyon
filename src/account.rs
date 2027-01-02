@@ -377,6 +377,7 @@ mod tests {
             id: "phone".into(),
             label: "device".into(),
             public_key: "phone-key".into(),
+            this_computer: false,
         }];
         let owner = Registration::paired(Some(&host)).unwrap();
         let mut listing = json!({"enabled":true,"hosts":[{"id":"mac","public_key":"key",

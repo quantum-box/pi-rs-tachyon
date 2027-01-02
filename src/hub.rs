@@ -21,6 +21,7 @@ use crate::cipher::{Channel, Handshake};
 use crate::codex;
 use crate::codex_hook;
 use crate::gate::{Gate, Mode};
+use crate::here::{self, Offer};
 use crate::jobs::{self, Jobs};
 use crate::mcp_app;
 use crate::models::{self, Choice};
@@ -94,6 +95,8 @@ enum Input {
     },
     PairingReady(u64, std::result::Result<Host, String>),
     Paired(u64, u32, std::result::Result<store::Client, String>),
+    /// The app on this computer, once the server knows it.
+    PairedHere(u32, std::result::Result<store::Client, String>),
     Power(Value),
 }
 
@@ -300,6 +303,8 @@ struct Hub {
     asked: HashMap<String, Request>,
     pairing: Option<Pairing>,
     pairing_ended: Option<Instant>,
+    /// Lets the app on this computer in without a code. Only macOS has one.
+    here: Option<Offer>,
     catalog: Catalog,
     /// The conversations of Bots that phones were told of, and whether a
     /// change still has to be told.
@@ -315,6 +320,33 @@ struct Hub {
     taking: Option<bool>,
     /// Answers to Bots that are being read or sent.
     answering: tokio::task::JoinSet<()>,
+}
+
+/// Tell the server of a phone that the owner let in.
+async fn register(
+    account: &Account,
+    tenant: &str,
+    host: &str,
+    label: String,
+    key: String,
+    this_computer: bool,
+) -> std::result::Result<store::Client, String> {
+    let listed = account
+        .pair(tenant, host, &label, &key)
+        .await
+        .map_err(|error| error.to_string())?;
+    listed
+        .clients
+        .into_iter()
+        .find(|client| client.public_key == key && valid_id("rhp_", &client.id))
+        // The name the owner saw, whatever the server says.
+        .map(|client| store::Client {
+            id: client.id,
+            label,
+            public_key: key,
+            this_computer,
+        })
+        .ok_or_else(|| "unexpected answer from Tachyon".into())
 }
 
 pub(crate) fn socket(directory: &Path) -> PathBuf {
@@ -377,6 +409,9 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
         asked: HashMap::new(),
         pairing: None,
         pairing_ended: None,
+        here: cfg!(target_os = "macos")
+            .then(Offer::new)
+            .and_then(Result::ok),
         catalog: Catalog {
             bots: bot::root(),
             roots: Roots::usual(),
@@ -437,6 +472,7 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
         });
     }
     let _ = std::fs::remove_file(path);
+    here::hide(&hub.directory);
     hub.workspace.shutdown(&mut hub.jobs).await;
     drop(lock);
     Ok(())
@@ -672,6 +708,7 @@ impl Hub {
             } => self.handed_over(&session, &phone, &id, result),
             Input::PairingReady(local, result) => self.pairing_ready(local, result),
             Input::Paired(local, peer, result) => self.paired(local, peer, result),
+            Input::PairedHere(peer, result) => self.paired_here(peer, result),
         }
     }
 
@@ -719,6 +756,29 @@ impl Hub {
             *held = host;
             changed
         });
+        self.offer_here();
+    }
+
+    /// The app on this computer may connect while this one is connected, unless
+    /// the owner removed it here.
+    fn offer_here(&mut self) {
+        let Some(offer) = &mut self.here else { return };
+        let link = self
+            .host
+            .as_ref()
+            .filter(|host| {
+                host.id.is_some()
+                    && !host.refuses_this_computer
+                    && (self.pairing.is_some() || !host.clients.is_empty())
+            })
+            .map(|host| {
+                // A handshake opens with one secret, so a code that is shown decides it.
+                let secret = self.pairing.as_ref().map_or(offer.secret, |p| p.secret);
+                here::link(host, &secret)
+            });
+        if let Err(error) = offer.show(&self.directory, link) {
+            self.problem = Some(error.to_string());
+        }
     }
 
     /// The server may remove phones, never add them.
@@ -984,6 +1044,7 @@ impl Hub {
                 self.tell(id, json!({"type":"replacing","ok":idle}));
                 if idle {
                     let _ = std::fs::remove_file(socket(&self.directory));
+                    here::hide(&self.directory);
                     std::process::exit(0);
                 }
             }
@@ -1195,30 +1256,23 @@ impl Hub {
                 return;
             }
         };
-        // A fresh private key is 32 bytes from the system's generator.
-        let secret = crate::cipher::generate()
-            .ok()
-            .and_then(|pair| <[u8; 32]>::try_from(pair.private).ok());
-        let Some(secret) = secret else {
+        let Ok(secret) = here::random() else {
             self.tell(
                 local,
                 json!({"type":"failed","message":"could not create a code"}),
             );
             return;
         };
-        use base64::Engine;
-        let link = format!(
-            "tachyon-ai://pi-remote?v=1&host={}&key={}&secret={}",
-            host.id.as_deref().unwrap_or_default(),
-            host.public_key,
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret)
-        );
+        let link = here::link(&host, &secret);
         let mut host = host;
         // It may have been changed since pairing began.
-        host.shared_with_bots = self
-            .host
-            .take()
-            .and_then(|current| current.shared_with_bots);
+        if let Some(current) = self.host.take() {
+            host.shared_with_bots = current.shared_with_bots;
+            if current.id == host.id {
+                host.clients = current.clients;
+                host.refuses_this_computer = current.refuses_this_computer;
+            }
+        }
         self.host = Some(host);
         self.save();
         self.pairing = Some(Pairing {
@@ -1259,22 +1313,7 @@ impl Hub {
         let id = host.id.clone().unwrap_or_default();
         let (key, label, inputs) = (key.clone(), label.clone(), self.inputs.clone());
         tokio::spawn(async move {
-            let result = account
-                .pair(&tenant, &id, &label, &key)
-                .await
-                .and_then(|host| {
-                    host.clients
-                        .into_iter()
-                        .find(|client| client.public_key == key && valid_id("rhp_", &client.id))
-                        // The name the owner saw, whatever the server says.
-                        .map(|client| store::Client {
-                            id: client.id,
-                            label,
-                            public_key: key,
-                        })
-                        .ok_or_else(|| Error::Config("unexpected answer from Tachyon".into()))
-                })
-                .map_err(|error| error.to_string());
+            let result = register(&account, &tenant, &id, label, key, false).await;
             let _ = inputs.send(Input::Paired(local, peer, result));
         });
     }
@@ -1320,32 +1359,97 @@ impl Hub {
         }
     }
 
+    /// The app on this computer showed that it runs as this user.
+    fn admit_here(&mut self, peer: u32, key: String, label: String) {
+        let Some(host) = &self.host else { return };
+        let (account, tenant) = (self.account.clone(), host.tenant.clone());
+        let id = host.id.clone().unwrap_or_default();
+        let inputs = self.inputs.clone();
+        tokio::spawn(async move {
+            let result = register(&account, &tenant, &id, label, key, true).await;
+            let _ = inputs.send(Input::PairedHere(peer, result));
+        });
+    }
+
+    fn paired_here(&mut self, peer: u32, result: std::result::Result<store::Client, String>) {
+        let waits = matches!(self.phones.get(&peer), Some(Phone::Confirming { .. }));
+        let mut gone = Vec::new();
+        let accepted = match (result, &mut self.host) {
+            // The owner may have removed this app while the server was asked.
+            (Ok(client), Some(host))
+                if waits && host.id.is_some() && !host.refuses_this_computer =>
+            {
+                // One app per computer: whoever lost its key gets a new place.
+                gone.extend(host.clients.iter().filter(|c| c.this_computer).cloned());
+                host.clients
+                    .retain(|held| !held.this_computer && held.public_key != client.public_key);
+                let key = client.public_key.clone();
+                let label = client.label.clone();
+                host.clients.push(client);
+                self.workspace.forget(&key);
+                self.save();
+                self.drop_unknown_phones();
+                self.update_wanted();
+                if let Some(pairing) = &self.pairing {
+                    self.tell(pairing.local, json!({"type":"here","label":label}));
+                }
+                true
+            }
+            (Ok(client), _) => {
+                gone.push(client);
+                false
+            }
+            (Err(message), _) => {
+                self.problem = Some(message);
+                false
+            }
+        };
+        self.answer_pairing(peer, accepted);
+        // The server knows a key that came again by the same id.
+        if let Some(host) = &self.host {
+            gone.retain(|old| host.clients.iter().all(|held| held.id != old.id));
+        }
+        if let Some(host) = self.host.clone().filter(|_| !gone.is_empty()) {
+            let account = self.account.clone();
+            tokio::spawn(async move {
+                let id = host.id.unwrap_or_default();
+                for client in gone {
+                    let _ = account.unpair(&host.tenant, &id, &client.id).await;
+                }
+            });
+        }
+    }
+
     fn end_pairing(&mut self, accepted: bool) {
         let Some(pairing) = self.pairing.take() else {
             return;
         };
         self.pairing_ended = Some(Instant::now());
         if let Some(peer) = pairing.peer {
-            let label = self.host.as_ref().map(|host| host.label.clone());
-            if let Some(Phone::Confirming { channel, .. }) = self.phones.get_mut(&peer) {
-                let message = if accepted {
-                    json!({"type":"paired","label":label})
-                } else {
-                    json!({"type":"refused"})
-                };
-                if let Ok(frames) = channel.seal(message.to_string().as_bytes()) {
-                    for frame in frames {
-                        let _ = self.relay.send(Said::Frame { peer, frame });
-                    }
-                }
-            }
-            self.phones.remove(&peer);
-            // An accepted phone leaves by itself once it has read the answer.
-            if !accepted {
-                let _ = self.relay.send(Said::Drop { peer });
-            }
+            self.answer_pairing(peer, accepted);
         }
         // `sweep` disconnects, once the phone has had time to read the answer.
+    }
+
+    fn answer_pairing(&mut self, peer: u32, accepted: bool) {
+        let label = self.host.as_ref().map(|host| host.label.clone());
+        if let Some(Phone::Confirming { channel, .. }) = self.phones.get_mut(&peer) {
+            let message = if accepted {
+                json!({"type":"paired","label":label})
+            } else {
+                json!({"type":"refused"})
+            };
+            if let Ok(frames) = channel.seal(message.to_string().as_bytes()) {
+                for frame in frames {
+                    let _ = self.relay.send(Said::Frame { peer, frame });
+                }
+            }
+        }
+        self.phones.remove(&peer);
+        // An accepted phone leaves by itself once it has read the answer.
+        if !accepted {
+            let _ = self.relay.send(Said::Drop { peer });
+        }
     }
 
     // --- Phones ---
@@ -1383,12 +1487,20 @@ impl Hub {
             return self.drop_phone(peer);
         };
         let handshake = match value["role"].as_str() {
-            Some("pairing") => match &self.pairing {
-                Some(pairing) if pairing.since.elapsed() < PAIRING_LIFETIME => {
-                    Handshake::pairing(&private, &pairing.secret).map(|handshake| (handshake, None))
-                }
-                _ => return self.drop_phone(peer),
-            },
+            Some("pairing") => {
+                let secret = match (&self.pairing, &self.here) {
+                    (Some(pairing), _) if pairing.since.elapsed() < PAIRING_LIFETIME => {
+                        &pairing.secret
+                    }
+                    (None, Some(offer))
+                        if self.host.as_ref().is_some_and(|h| !h.refuses_this_computer) =>
+                    {
+                        &offer.secret
+                    }
+                    _ => return self.drop_phone(peer),
+                };
+                Handshake::pairing(&private, secret).map(|handshake| (handshake, None))
+            }
             // The relay names the key; this Mac's own list admits it.
             Some("client") => {
                 let known = value["key"].as_str().filter(|key| {
@@ -1505,10 +1617,34 @@ impl Hub {
             self.count_phones();
             return;
         }
-        let label = serde_json::from_slice::<Value>(payload)
-            .ok()
-            .and_then(|value| value["label"].as_str().map(clean_label))
+        let said = serde_json::from_slice::<Value>(payload).unwrap_or_default();
+        let label = said["label"]
+            .as_str()
+            .map(clean_label)
             .filter(|label| !label.is_empty());
+        if !said["proof"].is_null() {
+            let admits = self
+                .host
+                .as_ref()
+                .is_some_and(|host| !host.refuses_this_computer);
+            let (Some(key), Some(label), true) = (phone_key, label, admits) else {
+                return self.drop_phone(peer);
+            };
+            if !self.here.as_mut().is_some_and(|o| o.take(&said["proof"])) {
+                return self.drop_phone(peer);
+            }
+            self.offer_here();
+            self.phones.insert(
+                peer,
+                Phone::Confirming {
+                    channel,
+                    key: key.clone(),
+                    label: label.clone(),
+                    code,
+                },
+            );
+            return self.admit_here(peer, key, label);
+        }
         let (Some(pairing), Some(key), Some(label)) = (
             self.pairing
                 .as_mut()
@@ -3958,6 +4094,7 @@ mod tests {
                     id: format!("rhp_{index}"),
                     label: "iPhone".into(),
                     public_key: phone.key.clone(),
+                    this_computer: false,
                 })
                 .collect();
             let (wanted, wants) = watch::channel(None);
@@ -3986,6 +4123,7 @@ mod tests {
                 asked: HashMap::new(),
                 pairing: None,
                 pairing_ended: None,
+                here: Offer::new().ok(),
                 catalog: Catalog {
                     bots: directory.path().join("bots"),
                     ..Catalog::default()
@@ -5652,6 +5790,96 @@ else:
         assert_eq!(world.hub.later["s"].len(), 1);
         world.hub.child("s", None);
         assert!(world.hub.later.is_empty());
+    }
+
+    /// What the app on this computer does with its file. Returns what it was
+    /// answered, if it got as far as its introduction.
+    fn come_from_here(world: &mut World, peer: u32, file: &Value, app: &TestPhone) -> bool {
+        use base64::Engine;
+        let secret = file["link"].as_str().unwrap().split("secret=").nth(1);
+        let secret: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(secret.unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        while world.said.try_recv().is_ok() {}
+        world
+            .hub
+            .relay_text(&json!({"type":"joined","peer":peer,"role":"pairing"}));
+        let mut state = crate::cipher::tests::phone(&app.keys.private, None, Some(&secret));
+        let mut buffer = vec![0; 1024];
+        let length = state.write_message(&[], &mut buffer).unwrap();
+        world.hub.frame(peer, &buffer[..length]);
+        let Ok(Said::Frame { frame, .. }) = world.said.try_recv() else {
+            return false;
+        };
+        state.read_message(&frame, &mut vec![0; 1024]).unwrap();
+        let said = json!({"label":"Mac","proof":file["proof"]}).to_string();
+        let length = state.write_message(said.as_bytes(), &mut buffer).unwrap();
+        world.hub.frame(peer, &buffer[..length]);
+        matches!(world.hub.phones.get(&peer), Some(Phone::Confirming { .. }))
+    }
+
+    #[tokio::test]
+    async fn the_app_on_this_computer_comes_in_with_its_file_once() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let path = here::file(&world.hub.directory);
+        let read = || -> Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+        world.hub.update_wanted();
+        let file = read();
+        let client = |id: &str, key: &str| store::Client {
+            id: id.into(),
+            label: "Mac".into(),
+            public_key: key.into(),
+            this_computer: true,
+        };
+
+        // Without the proof, the same secret opens nothing.
+        let app = phone();
+        let without = json!({"link":file["link"],"proof":"no"});
+        assert!(!come_from_here(&mut world, 1, &without, &app));
+        assert!(come_from_here(&mut world, 2, &file, &app));
+        world.hub.paired_here(2, Ok(client("rhp_a", &app.key)));
+        assert!(world.join(3, &app) && world.join(4, &owner));
+
+        // The file is used up, and the next one replaces only this app.
+        assert!(!come_from_here(&mut world, 5, &file, &phone()));
+        let again = phone();
+        assert!(come_from_here(&mut world, 6, &read(), &again));
+        world.hub.paired_here(6, Ok(client("rhp_b", &again.key)));
+        assert!(!world.join(7, &app));
+        assert!(world.join(8, &again) && world.join(9, &owner));
+
+        // One that left before it was let in gets no place.
+        let late = phone();
+        assert!(come_from_here(&mut world, 10, &read(), &late));
+        world.hub.relay_text(&json!({"type":"left","peer":10}));
+        world.hub.paired_here(10, Ok(client("rhp_c", &late.key)));
+        assert!(!world.join(11, &late) && world.join(12, &again));
+
+        // While a code is shown, the app still needs no answer at the terminal.
+        world.hub.pairing = Some(Pairing {
+            local: 1,
+            secret: [7; 32],
+            since: Instant::now(),
+            peer: None,
+        });
+        world.hub.update_wanted();
+        assert!(come_from_here(&mut world, 13, &read(), &phone()));
+        assert!(world.hub.pairing.as_ref().unwrap().peer.is_none());
+        world.hub.end_pairing(false);
+        world.hub.update_wanted();
+
+        let (held, refused) = (read(), phone());
+        assert!(come_from_here(&mut world, 14, &held, &refused));
+        let held = read();
+        world.hub.host.as_mut().unwrap().refuses_this_computer = true;
+        world.hub.update_wanted();
+        assert!(!path.exists());
+        world.hub.paired_here(14, Ok(client("rhp_d", &refused.key)));
+        assert!(!world.join(15, &refused));
+        assert!(!come_from_here(&mut world, 16, &held, &phone()));
     }
 
     #[test]
