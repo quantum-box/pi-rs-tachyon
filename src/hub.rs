@@ -26,6 +26,7 @@ use crate::mcp_app;
 use crate::models::{self, Choice};
 use crate::notices::{self, Notice, Notices, session_ref};
 use crate::power;
+use crate::questions::{self, Question};
 use crate::relay::{Ended, Heard, Said};
 use crate::review::{self, Scope, Verdict};
 use crate::session::{self, Driver, Live, NEVER_STARTED, Start, spawn};
@@ -61,6 +62,8 @@ type Local = mpsc::UnboundedSender<Value>;
 type Answer = std::result::Result<Value, (&'static str, String)>;
 
 enum Input {
+    /// What the owner's Bot asks, or nothing when that could not be read.
+    Asked(Vec<Question>),
     LocalOpened(u64, Local),
     LocalSaid(u64, Value),
     LocalClosed(u64),
@@ -192,6 +195,82 @@ struct Catalog {
     roots: Roots,
 }
 
+/// What is needed to list the stored sessions beside the hub's own work.
+struct List {
+    directory: PathBuf,
+    catalog: Catalog,
+    /// The sessions the hub holds, as they are now.
+    live: HashMap<String, Value>,
+}
+
+impl List {
+    /// The newest sessions, archived ones or the others.
+    fn sessions(&self, archived: bool) -> Vec<Value> {
+        // Showing too much beats hiding sessions behind an error.
+        let archive = store::Archive::load(&self.directory).unwrap_or_default();
+        let mut listed = self.live.clone();
+        let open = self.catalog.roots.open();
+        for known in sessions(&self.catalog) {
+            if listed.contains_key(&known.id) {
+                continue;
+            }
+            let mut summary = session::summary(
+                &known.id,
+                known.title.as_deref(),
+                &known.folder,
+                Some(known.modified),
+                if known.bot.as_ref().is_some_and(|bot| bot.running) {
+                    "running"
+                } else {
+                    "idle"
+                },
+                false,
+                known.bot.as_ref(),
+            );
+            if let Some(agent) = known.agent {
+                summary["agent"] = json!(agent.provider());
+                if let Some(busy) = open.busy(agent, &known.id, known.working) {
+                    summary["in_terminal"] = json!(true);
+                    summary["state"] = json!(if busy { "running" } else { "idle" });
+                }
+            }
+            listed.insert(known.id, summary);
+        }
+        let mut listed: Vec<Value> = listed
+            .into_values()
+            .filter(|session| archive.holds(session) == archived)
+            .collect();
+        listed.sort_by_key(|session| std::cmp::Reverse(session["updated_at"].as_u64()));
+        listed.truncate(100);
+        listed
+    }
+
+    /// The last messages of one session, without opening it for anyone.
+    fn told(&self, id: &str) -> Option<Value> {
+        uuid::Uuid::parse_str(id).ok()?;
+        let path = path_of(&self.catalog, id).or_else(|| {
+            sessions(&self.catalog);
+            path_of(&self.catalog, id)
+        })?;
+        let live = match self.catalog.roots.owner(&path) {
+            Some(agent) => Live::load_agent(agent, &path).ok()?,
+            None => Live::load(&path)
+                .ok()?
+                .for_bot(Bot::of(&self.catalog.bots, &path)),
+        };
+        if live.id != id {
+            return None;
+        }
+        // The list knows whether it works now, also at the computer.
+        let summary = self
+            .sessions(false)
+            .into_iter()
+            .find(|session| session["id"] == id)
+            .unwrap_or_else(|| live.summary());
+        Some(questions::transcript(&summary, &live.transcript.snapshot()))
+    }
+}
+
 struct Hub {
     directory: PathBuf,
     account: Account,
@@ -232,6 +311,8 @@ struct Hub {
     /// The battery as every phone knows it, and when it was last looked at.
     power: Option<Value>,
     power_read: Option<Instant>,
+    /// Set while it takes what Bots ask: whether it was told of more.
+    taking: Option<bool>,
 }
 
 pub(crate) fn socket(directory: &Path) -> PathBuf {
@@ -306,6 +387,7 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
         awake: None,
         power: None,
         power_read: None,
+        taking: None,
     };
     hub.update_wanted();
     let mut flush = tokio::time::interval(FLUSH);
@@ -493,6 +575,7 @@ async fn no_longer(wants: &mut watch::Receiver<Option<Host>>, id: &str) {
 impl Hub {
     fn handle(&mut self, input: Input) {
         match input {
+            Input::Asked(questions) => self.asked_by_bot(questions),
             Input::LocalOpened(id, sender) => {
                 self.locals.insert(id, sender);
             }
@@ -648,6 +731,9 @@ impl Hub {
             }
         }
         if host.clients.len() != before || host.id.is_none() {
+            if host.clients.is_empty() {
+                host.shared_with_bots = None;
+            }
             self.save();
             self.drop_unknown_phones();
             self.update_wanted();
@@ -830,6 +916,18 @@ impl Hub {
                     return;
                 }
                 self.tell(id, self.jobs.local_status(self.account.uses_default_api()));
+            }
+            Some("bots") => {
+                if let Some(enabled) = value.get("enabled")
+                    && enabled
+                        .as_bool()
+                        .is_none_or(|on| self.share_with_bots(on).is_err())
+                {
+                    self.tell(id, json!({"type":"unavailable"}));
+                    return;
+                }
+                let enabled = self.host.as_ref().is_some_and(Host::shares_with_bots);
+                self.tell(id, json!({"type":"bots","enabled":enabled}));
             }
             Some(kind @ ("track_vm" | "track_mac")) => {
                 let active = value["tenant"].as_str().is_some_and(|tenant| match kind {
@@ -1116,6 +1214,12 @@ impl Hub {
             host.public_key,
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret)
         );
+        let mut host = host;
+        // It may have been changed since pairing began.
+        host.shared_with_bots = self
+            .host
+            .take()
+            .and_then(|current| current.shared_with_bots);
         self.host = Some(host);
         self.save();
         self.pairing = Some(Pairing {
@@ -1256,6 +1360,7 @@ impl Hub {
                 self.connected = true;
                 self.problem = None;
             }
+            (Some("asked"), _) => self.take_questions(),
             (Some("joined"), Some(peer)) => self.joined(peer, value),
             (Some("left"), Some(peer)) => {
                 self.phones.remove(&peer);
@@ -1638,51 +1743,9 @@ impl Hub {
             }
             "sessions.list" => {
                 let archived = params["archived"] == true;
-                let directory = self.directory.clone();
-                let catalog = self.catalog.clone();
-                let live: HashMap<String, Value> = self
-                    .sessions
-                    .iter()
-                    .map(|(id, live)| (id.clone(), live.summary()))
-                    .collect();
+                let list = self.list();
                 self.beside(phone, id, move || {
-                    // Showing too much beats hiding sessions behind an error.
-                    let archive = store::Archive::load(&directory).unwrap_or_default();
-                    let mut listed = live;
-                    let open = catalog.roots.open();
-                    for known in sessions(&catalog) {
-                        if listed.contains_key(&known.id) {
-                            continue;
-                        }
-                        let mut summary = session::summary(
-                            &known.id,
-                            known.title.as_deref(),
-                            &known.folder,
-                            Some(known.modified),
-                            if known.bot.as_ref().is_some_and(|bot| bot.running) {
-                                "running"
-                            } else {
-                                "idle"
-                            },
-                            false,
-                            known.bot.as_ref(),
-                        );
-                        if let Some(agent) = known.agent {
-                            summary["agent"] = json!(agent.provider());
-                            if let Some(busy) = open.busy(agent, &known.id, known.working) {
-                                summary["in_terminal"] = json!(true);
-                                summary["state"] = json!(if busy { "running" } else { "idle" });
-                            }
-                        }
-                        listed.insert(known.id, summary);
-                    }
-                    let mut listed: Vec<Value> = listed
-                        .into_values()
-                        .filter(|session| archive.holds(session) == archived)
-                        .collect();
-                    listed.sort_by_key(|session| std::cmp::Reverse(session["updated_at"].as_u64()));
-                    listed.truncate(100);
-                    Ok(json!({"sessions":listed}))
+                    Ok(json!({"sessions":list.sessions(archived)}))
                 })
             }
             "session.open" => Some(self.open(peer, &session, params)),
@@ -3311,6 +3374,80 @@ impl Hub {
         }
     }
 
+    // --- Questions of the owner's Bots ---
+
+    fn share_with_bots(&mut self, on: bool) -> Result<()> {
+        let paired = |host: &&mut Host| !host.clients.is_empty() && host.id.is_some();
+        let Some(host) = self.host.as_mut().filter(paired) else {
+            return Err(Error::Config("no phone is paired".into()));
+        };
+        let before = host.shared_with_bots.take();
+        host.shared_with_bots = host.id.clone().filter(|_| on);
+        let saved = store::save(&self.directory, host);
+        if saved.is_err() && on {
+            host.shared_with_bots = before;
+        }
+        saved
+    }
+
+    /// The relay says only that there is a question. The server says which,
+    /// to this registration alone.
+    fn take_questions(&mut self) {
+        if let Some(more) = &mut self.taking {
+            *more = true;
+            return;
+        }
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        let Some(id) = host.id else { return };
+        self.taking = Some(false);
+        let (account, inputs) = (self.account.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let asked = account
+                .questions(&host.tenant, &id, &host.public_key)
+                .await
+                .unwrap_or_default();
+            let _ = inputs.send(Input::Asked(asked));
+        });
+    }
+
+    fn asked_by_bot(&mut self, questions: Vec<Question>) {
+        if self.taking.take() == Some(true) {
+            self.take_questions();
+        }
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        let Some(id) = host.id.clone() else { return };
+        for question in questions {
+            // A question that is taken twice is answered once by the server.
+            let list = host.shares_with_bots().then(|| self.list());
+            let (account, host, id) = (self.account.clone(), host.clone(), id.clone());
+            tokio::spawn(async move {
+                let Question { id: asked, session } = question;
+                let read = tokio::task::spawn_blocking(move || answer_bot(list, session));
+                let answer = read.await.unwrap_or_else(|_| questions::missing());
+                // Nobody waits for an answer that comes late, so it is sent once.
+                let _ = account
+                    .answer_question(&host.tenant, &id, &host.public_key, &asked, &answer)
+                    .await;
+            });
+        }
+    }
+
+    fn list(&self) -> List {
+        List {
+            directory: self.directory.clone(),
+            catalog: self.catalog.clone(),
+            live: self
+                .sessions
+                .iter()
+                .map(|(id, live)| (id.clone(), live.summary()))
+                .collect(),
+        }
+    }
+
     // --- Housekeeping ---
 
     fn sweep(&mut self) {
@@ -3597,6 +3734,15 @@ pub(crate) fn valid_id(prefix: &str, id: &str) -> bool {
     })
 }
 
+/// Without a list the owner does not share the sessions of this computer.
+fn answer_bot(list: Option<List>, session: Option<String>) -> Value {
+    match (list, session) {
+        (None, _) => questions::not_shared(),
+        (Some(list), None) => questions::sessions(&list.sessions(false)),
+        (Some(list), Some(id)) => list.told(&id).unwrap_or_else(questions::missing),
+    }
+}
+
 /// The `pi` to run until a terminal names its own. A version manager can put
 /// another `pi` first on the path, so prefer the one installed with this program.
 pub(crate) fn beside(program: Option<&Path>) -> PathBuf {
@@ -3843,6 +3989,7 @@ mod tests {
                 awake: None,
                 power: None,
                 power_read: None,
+                taking: None,
             };
             Self {
                 hub,
@@ -6651,6 +6798,72 @@ done
         world.hub.programs.codex = Some(program);
         world.hub.catalog.roots.codex = home;
         (world, folder, id)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bots_read_sessions_only_where_the_owner_shares_this_registration() {
+        let owner = phone();
+        let (mut world, folder, id) = with_codex(&owner);
+        let ask = |hub: &Hub, session: Option<&str>| {
+            let shares = hub.host.as_ref().is_some_and(Host::shares_with_bots);
+            let list = shares.then(|| hub.list());
+            answer_bot(list, session.map(str::to_owned))
+        };
+        let (sender, mut terminal) = mpsc::unbounded_channel();
+        world.hub.locals.insert(9, sender);
+        let mut say = |hub: &mut Hub, value: Value| {
+            hub.local(9, &value);
+            terminal.try_recv().unwrap()
+        };
+        assert_eq!(ask(&world.hub, None), json!({"status":"not_shared"}));
+        let shown = say(&mut world.hub, json!({"type":"bots"}));
+        assert_eq!(shown["enabled"], false);
+        let shown = say(&mut world.hub, json!({"type":"bots","enabled":true}));
+        assert_eq!(shown["enabled"], true);
+
+        let listed = ask(&world.hub, None);
+        let session = &listed["sessions"][0];
+        assert_eq!(
+            (&session["id"], &session["agent"], &session["folder"]),
+            (&json!(id), &json!("codex"), &json!(folder))
+        );
+        let read = ask(&world.hub, Some(&id));
+        assert_eq!(
+            read["messages"],
+            json!([{"from":"person","text":"Earlier"}])
+        );
+        // Reading opens nothing: no phone sees a change.
+        assert!(world.hub.sessions.is_empty());
+        for other in ["../auth", &uuid::Uuid::new_v4().to_string()] {
+            assert_eq!(ask(&world.hub, Some(other)), json!({"status":"missing"}));
+        }
+
+        // The choice is kept, and belongs to this registration.
+        let kept = store::load(&world.hub.directory).unwrap().unwrap();
+        assert!(kept.shares_with_bots());
+        world.hub.host.as_mut().unwrap().id = Some("other".into());
+        assert_eq!(ask(&world.hub, None), json!({"status":"not_shared"}));
+        world.hub.host = Some(kept);
+        say(&mut world.hub, json!({"type":"bots","enabled":false}));
+        assert_eq!(ask(&world.hub, Some(&id)), json!({"status":"not_shared"}));
+        say(&mut world.hub, json!({"type":"bots","enabled":true}));
+        world.hub.listed(Some(Vec::new()));
+        assert_eq!(ask(&world.hub, None), json!({"status":"not_shared"}));
+        let refused = say(&mut world.hub, json!({"type":"bots","enabled":true}));
+        assert_eq!(refused["type"], "unavailable");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn questions_told_of_meanwhile_are_taken_once_more() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        world.hub.taking = Some(false);
+        world.hub.relay_text(&json!({"type":"asked"}));
+        assert_eq!(world.hub.taking, Some(true));
+        world.hub.handle(Input::Asked(Vec::new()));
+        assert_eq!(world.hub.taking, Some(false));
+        world.hub.handle(Input::Asked(Vec::new()));
+        assert_eq!(world.hub.taking, None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

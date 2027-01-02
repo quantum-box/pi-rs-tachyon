@@ -23,6 +23,10 @@ pub(crate) struct Host {
     private_key: String,
     pub public_key: String,
     pub clients: Vec<Client>,
+    /// The registration whose owner lets their Bots read the sessions here.
+    /// A new registration starts without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_with_bots: Option<String>,
 }
 
 impl Host {
@@ -35,7 +39,12 @@ impl Host {
             private_key: crate::cipher::hex(&pair.private),
             public_key: crate::cipher::hex(&pair.public),
             clients: Vec::new(),
+            shared_with_bots: None,
         })
+    }
+
+    pub fn shares_with_bots(&self) -> bool {
+        self.id.is_some() && self.id == self.shared_with_bots
     }
 
     pub fn private(&self) -> Result<[u8; 32]> {

@@ -3,7 +3,8 @@
 How a phone operates pi-rs on its owner's Mac. The phone and the Mac each
 connect out to Tachyon Realtime. Everything between them is sealed end to end;
 the server sees the size and time of frames, never a conversation, a command,
-a folder or a file name.
+a folder or a file name. The one exception is what the owner asks their own Bot
+about the sessions here, once they shared them (see Questions of a Bot).
 
 `pi-remote` is a separate pi-rs extension. Upstream Pi has no counterpart.
 
@@ -25,10 +26,13 @@ a folder or a file name.
     (phone; see Notices)
   - `{"action":"notify","host_id","public_key","notice":"waiting"|"finished","session_ref","except":[client id]}` (Mac)
   - `{"action":"report_jobs","host_id","public_key","jobs":[job]}` (Mac, opt-in)
+  - `{"action":"take_questions","host_id","public_key"}` (Mac; see Questions of a Bot)
+  - `{"action":"answer_question","host_id","public_key","question_id","answer"}` (Mac)
   - `{"action":"ticket","host_id","role":"host"|"client"|"pairing","public_key"}`;
     `public_key` is omitted for `pairing`.
 
-  and answers `{"host": {...}|null, "ticket": {"ticket","expires_at"}|null}`.
+  and answers `{"host": {...}|null, "ticket": {"ticket","expires_at"}|null}`,
+  and `"questions": [{"id","session"?}]` to `take_questions`.
 
 Keys are X25519 public keys as 64 lowercase hexadecimal digits. A ticket works
 once, for 60 seconds.
@@ -74,6 +78,28 @@ writes exactly one of `finished\n`, `failed\n`, or `cancelled\n` to the pipe.
 EOF without a result or a 24-hour timeout interrupts the receipt. If sharing
 is disabled or the paired tenant differs, the helper exits immediately.
 Garden can ignore the helper's exit status.
+
+## Questions of a Bot
+
+A person can ask their own Tachyon Bot about the sessions on this Mac. While
+they wait, the relay sends the Mac the text message `{"type":"asked"}`. It
+carries nothing else, and anyone who knows the host's ID can cause it. The Mac
+then posts `take_questions` with its owner's bearer. The server gives the
+questions of this owner to this registration only. A question without `session`
+asks for the list, and one with it for that session. The Mac answers each with
+`answer_question`:
+
+- `{"status":"not_shared"}` unless the owner ran `pi-remote bots on` for this
+  registration. Nothing of a session leaves the Mac then.
+- `{"status":"sessions","sessions":[{"id","title","folder","state","agent"?,"updated_at"?}]}`,
+  the newest sessions that are not archived, at most 100 and 64 KiB.
+- `{"status":"transcript","session":{...},"messages":[{"from":"person"|"agent","text"}],"cut":bool}`,
+  the last messages, at most 24 KiB and 4 KiB each. Commands, their output and
+  diffs are never sent.
+- `{"status":"missing"}` for a session it cannot read.
+
+The server keeps an answer encrypted until the Bot has read it, for 30 seconds
+at most. What the Bot then says stays in its chat.
 
 ## Socket
 

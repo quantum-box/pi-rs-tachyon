@@ -52,6 +52,13 @@ enum RemoteCommand {
         #[command(subcommand)]
         command: Option<JobsCommand>,
     },
+    /// Let your own Tachyon Bots read this computer's sessions when you ask
+    /// them: the list, and what was said in a session you ask about.
+    Bots {
+        /// Shows the setting when left out.
+        #[arg(value_enum)]
+        set: Option<Switch>,
+    },
     /// Stop a phone from using this computer.
     Remove {
         /// Phone id from `pi-remote status`.
@@ -114,6 +121,7 @@ pub(crate) fn run() -> Result<()> {
             ..
         } => runtime()?.block_on(crate::ask::run(model.as_deref(), report_tenant.as_deref())),
         RemoteCommand::Jobs { command } => jobs(command),
+        RemoteCommand::Bots { set } => bots(set.map(|set| matches!(set, Switch::On))),
         RemoteCommand::Remove { phone } => runtime()?.block_on(remove(&phone)),
     }
 }
@@ -162,6 +170,38 @@ fn jobs(command: Option<JobsCommand>) -> Result<()> {
             field("state"),
             field("job_ref")
         );
+    }
+    Ok(())
+}
+
+fn bots(set: Option<bool>) -> Result<()> {
+    let mut question = json!({"type":"bots"});
+    if let Some(on) = set {
+        question["enabled"] = json!(on);
+    }
+    let answer = exchange(&question)?;
+    if answer.is_none() && set == Some(false) {
+        crate::questions::stop_offline(&store::directory())?;
+        println!("Sessions shared with your Bots: off");
+        return Ok(());
+    }
+    let Some(on) = answer
+        .filter(|answer| answer["type"] == "bots")
+        .and_then(|answer| answer["enabled"].as_bool())
+    else {
+        return Err(Error::Config(
+            "start this version of pi-remote with a paired phone first".into(),
+        ));
+    };
+    if on {
+        println!(
+            "Sessions shared with your Bots: on\n\
+             When you ask a Bot of yours, the titles, folders and states of the sessions \
+             here, and what was said in a session you ask about, go to Tachyon and to the \
+             model of that Bot."
+        );
+    } else {
+        println!("Sessions shared with your Bots: off");
     }
     Ok(())
 }
