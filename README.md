@@ -229,6 +229,20 @@ Bots asked it to do. Such a session can be read and its changes seen, also
 while it works. Only the worker writes to it: continue it in the Bot's chat, or
 in the app, which hands the message to Tachyon Cloud.
 
+## Ask your Bot about this Mac
+
+Your Tachyon Bots can tell you what is running here and what happened in a
+session of pi, Claude Code, Codex or Antigravity. This is off by default. After
+pairing, run `pi-remote bots on`.
+
+Nothing is sent until you ask a Bot. Then the titles, folders and states of the
+sessions, and the last messages of a session you ask about, go to Tachyon and
+to the model of that Bot. Commands, their output and diffs stay on the Mac.
+Bots only read: they cannot write to a session.
+
+`pi-remote bots off` stops it, and so does removing the last phone. What a Bot
+already told you stays in its chat.
+
 ## Coding Jobs
 
 Sharing is off by default. After pairing and running `pi-remote start`, run

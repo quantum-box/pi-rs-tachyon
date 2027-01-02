@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::jobs::{Delivery, Job, Pause, Registration};
+use crate::questions::Question;
 
 pub(crate) const DEFAULT_API: &str = "https://api.n1.tachy.one";
 
@@ -62,6 +63,8 @@ pub(crate) struct RegisteredHost {
 struct Receipt {
     host: Option<RegisteredHost>,
     ticket: Option<Ticket>,
+    #[serde(default)]
+    questions: Vec<Question>,
 }
 
 #[derive(Deserialize)]
@@ -269,6 +272,34 @@ impl Account {
             tenant,
             json!({"action":"notify","host_id":host,"public_key":key,
                 "notice":notice.name(),"session_ref":session_ref,"except":except}),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// What the owner's Bot wants to know now.
+    pub async fn questions(&self, tenant: &str, host: &str, key: &str) -> Result<Vec<Question>> {
+        Ok(self
+            .change(
+                tenant,
+                json!({"action":"take_questions","host_id":host,"public_key":key}),
+            )
+            .await?
+            .questions)
+    }
+
+    pub async fn answer_question(
+        &self,
+        tenant: &str,
+        host: &str,
+        key: &str,
+        question: &str,
+        answer: &Value,
+    ) -> Result<()> {
+        self.change(
+            tenant,
+            json!({"action":"answer_question","host_id":host,"public_key":key,
+                "question_id":question,"answer":answer}),
         )
         .await
         .map(|_| ())

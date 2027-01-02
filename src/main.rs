@@ -43,6 +43,8 @@ mod notices;
 #[cfg(unix)]
 mod power;
 #[cfg(unix)]
+mod questions;
+#[cfg(unix)]
 mod relay;
 #[cfg(unix)]
 mod repository;
