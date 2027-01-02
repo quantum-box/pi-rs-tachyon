@@ -2684,7 +2684,7 @@ impl Hub {
         }
         if live.elsewhere && live.agent.as_ref().map(Stored::agent) == Some(Agent::Codex) {
             return Some(Err((
-                "busy",
+                "failed",
                 "コンピュータの Codex で開いている間は、モデルもそちらで選んでください。".into(),
             )));
         }
@@ -6713,7 +6713,7 @@ done
 
         let model = json!({"session":id,"provider":codex::PROVIDER,"id":"other"});
         let refused = world.asks(&owner, "4", "session.model", model).await;
-        assert_eq!(refused["error"]["code"], "busy");
+        assert_eq!(refused["error"]["code"], "failed");
         // While it works, a message could wait for hours.
         let path = world.hub.sessions[&id].path.clone();
         let started = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}});

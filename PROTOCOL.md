@@ -228,8 +228,8 @@ reads along, a message is refused with `failed`, and deleting with `busy`.
 Since 0.9.1 the Codex that has a conversation open takes messages for it, with
 its own model and permissions: `session.prompt` answers once it accepted one,
 which takes up to half a minute, or with `failed` after the message was
-withdrawn. `session.prompt` while it works and `session.model` are refused with
-`busy`.
+withdrawn. While it works, `session.prompt` is refused with `busy`.
+`session.model` is refused with `failed`.
 
 Codex can change several files in one step. The approval and the item then have
 the tool `apply_patch`, with all paths and the whole diff. Access to a host asks
