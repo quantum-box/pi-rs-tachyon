@@ -313,6 +313,8 @@ struct Hub {
     power_read: Option<Instant>,
     /// Set while it takes what Bots ask: whether it was told of more.
     taking: Option<bool>,
+    /// Answers to Bots that are being read or sent.
+    answering: tokio::task::JoinSet<()>,
 }
 
 pub(crate) fn socket(directory: &Path) -> PathBuf {
@@ -388,6 +390,7 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
         power: None,
         power_read: None,
         taking: None,
+        answering: Default::default(),
     };
     hub.update_wanted();
     let mut flush = tokio::time::interval(FLUSH);
@@ -709,6 +712,7 @@ impl Hub {
             .host
             .clone()
             .filter(|host| self.pairing.is_some() || !host.clients.is_empty());
+        self.stop_answers_unless_shared();
         self.wanted.send_if_modified(|held| {
             let id = |host: &Option<Host>| host.as_ref().and_then(|host| host.id.clone());
             let changed = id(held) != id(&host);
@@ -3382,7 +3386,15 @@ impl Hub {
         if saved.is_err() && on {
             host.shared_with_bots = before;
         }
+        self.stop_answers_unless_shared();
         saved
+    }
+
+    /// What was not sent when sharing ended stays here.
+    fn stop_answers_unless_shared(&mut self) {
+        if !self.host.as_ref().is_some_and(Host::shares_with_bots) {
+            self.answering.abort_all();
+        }
     }
 
     /// The relay says only that there is a question. The server says which,
@@ -3419,7 +3431,8 @@ impl Hub {
             // A question that is taken twice is answered once by the server.
             let list = host.shares_with_bots().then(|| self.list());
             let (account, host, id) = (self.account.clone(), host.clone(), id.clone());
-            tokio::spawn(async move {
+            while self.answering.try_join_next().is_some() {}
+            self.answering.spawn(async move {
                 let Question { id: asked, session } = question;
                 let read = tokio::task::spawn_blocking(move || answer_bot(list, session));
                 let answer = read.await.unwrap_or_else(|_| questions::missing());
@@ -3985,6 +3998,7 @@ mod tests {
                 power: None,
                 power_read: None,
                 taking: None,
+                answering: Default::default(),
             };
             Self {
                 hub,
@@ -6839,10 +6853,18 @@ done
         world.hub.host.as_mut().unwrap().id = Some("other".into());
         assert_eq!(ask(&world.hub, None), json!({"status":"not_shared"}));
         world.hub.host = Some(kept);
+        world.hub.answering.spawn(std::future::pending());
+        say(&mut world.hub, json!({"type":"bots","enabled":true}));
+        assert!(world.hub.answering.try_join_next().is_none());
         say(&mut world.hub, json!({"type":"bots","enabled":false}));
+        let stopped = world.hub.answering.join_next().await.unwrap();
+        assert!(stopped.unwrap_err().is_cancelled());
         assert_eq!(ask(&world.hub, Some(&id)), json!({"status":"not_shared"}));
         say(&mut world.hub, json!({"type":"bots","enabled":true}));
+        world.hub.answering.spawn(std::future::pending());
         world.hub.listed(Some(Vec::new()));
+        let stopped = world.hub.answering.join_next().await.unwrap();
+        assert!(stopped.unwrap_err().is_cancelled());
         assert_eq!(ask(&world.hub, None), json!({"status":"not_shared"}));
         let refused = say(&mut world.hub, json!({"type":"bots","enabled":true}));
         assert_eq!(refused["type"], "unavailable");
