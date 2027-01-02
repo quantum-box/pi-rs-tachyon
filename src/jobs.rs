@@ -648,6 +648,7 @@ pub(crate) mod tests {
             id: "phone".into(),
             label: "private label".into(),
             public_key: "paired".into(),
+            this_computer: false,
         });
         let jobs = Jobs::load(folder.path(), Some(&host));
         (folder, host, jobs)
@@ -951,6 +952,7 @@ pub(crate) mod tests {
             id: "new".into(),
             label: "phone".into(),
             public_key: "new-key".into(),
+            this_computer: false,
         });
         jobs.bind(Some(&host));
         assert_eq!(jobs.status()["pending"], 1);

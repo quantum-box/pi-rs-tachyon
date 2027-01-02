@@ -30,6 +30,8 @@ mod codex_hook;
 #[cfg(unix)]
 mod gate;
 #[cfg(unix)]
+mod here;
+#[cfg(unix)]
 mod hooks;
 #[cfg(unix)]
 mod hub;

@@ -20,6 +20,14 @@ Upstream Pi has no counterpart. macOS and Linux only.
    account and tenant. Compare the six digits and answer `y`. `--tenant` selects
    a tenant other than the CLI's active one.
 
+   Without a camera, paste the link that is printed below the code.
+
+   The Tachyon AI app for Mac finds this computer by itself: open Workspace
+   while a phone is paired or the code is shown, signed in to the same account
+   and tenant. It reads `~/.pi-rs/remote/app/link.json`, which only your user
+   can read and which works once. After `pi-remote remove` of that app, it
+   needs the link again.
+
    On Linux, such as your own server, the steps are the same. The phone shows
    the host name; `--name` chooses another one.
 

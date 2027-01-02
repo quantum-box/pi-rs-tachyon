@@ -302,6 +302,13 @@ async fn remove(phone: &str) -> Result<()> {
             "no phone has this id; see `pi-remote status`".into(),
         ));
     }
+    if host
+        .clients
+        .iter()
+        .any(|client| client.id == phone && client.this_computer)
+    {
+        host.refuses_this_computer = true;
+    }
     // This Mac's list decides, so removal works without the network.
     host.keep_clients(|client| client.id != phone);
     store::save(&directory, &host)?;
@@ -386,7 +393,12 @@ fn status() -> Result<()> {
             "  {}  {}{}",
             plain(&client.id),
             plain(&client.label),
-            if here { "  (in use)" } else { "" }
+            match (client.this_computer, here) {
+                (true, true) => "  (this computer, in use)",
+                (true, false) => "  (this computer)",
+                (false, true) => "  (in use)",
+                (false, false) => "",
+            }
         );
     }
     Ok(())
@@ -421,8 +433,9 @@ fn pair(tenant: Option<String>, name: Option<String>) -> Result<()> {
                     "1. Open Tachyon AI on your iPhone, signed in to the same account and tenant."
                 );
                 println!(
-                    "2. Open Workspace, tap “コンピュータを追加” (“Mac を追加” in older apps), and scan this code.\n"
+                    "2. Open Workspace, tap “コンピュータを追加” (“Mac を追加” in older apps), and scan this code."
                 );
+                println!("   Without a camera, paste this link there instead:\n\n{link}\n");
                 println!("The code works once, for 5 minutes. Ctrl-C cancels.");
             }
             Some("confirm") => {
@@ -450,6 +463,9 @@ fn pair(tenant: Option<String>, name: Option<String>) -> Result<()> {
                     return Ok(());
                 }
             }
+            Some("here") => println!(
+                "The Tachyon AI app on this computer is connected. The code still works for a phone."
+            ),
             Some("left") => println!("The phone disconnected. Scan the code again."),
             Some("paired") => {
                 println!(
