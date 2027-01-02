@@ -80,7 +80,11 @@ pi's environment is not passed on.
 - The modes below apply as they do to pi. Everything but reading and
   Claude's own task list asks, also what your Claude Code settings allow.
 - A conversation that is open in Claude Code on the computer can be read while
-  it runs. Close it there before you continue it on the phone.
+  it runs. Claude Code takes no message of yours from another program, so a
+  message from the phone goes on in a copy named `…（続き）`. The open
+  conversation stays as it is and does not learn of the copy. While it works or
+  waits for your answer there, no copy is made. An app that cannot follow into
+  the copy asks you to close the conversation first.
 - In a folder where you never answered Claude Code's trust question, the
   folder's own settings, hooks and MCP servers stay off.
 - Claude Code's questions with choices, plan mode and background commands are

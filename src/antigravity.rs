@@ -353,7 +353,7 @@ pub(crate) fn resume(
     start: Start<'_>,
     lines: impl Fn(Option<Value>) + Send + Sync + 'static,
 ) -> Result<UnboundedSender<Value>> {
-    let (Start::Resume(model) | Start::New(model)) = start;
+    let (Start::Resume(model) | Start::New(model) | Start::Fork(_, _, model)) = start;
     let started = self::start(program, home, folder)?;
     let (sender, commands) = mpsc::unbounded_channel();
     let (id, home, folder) = (id.to_owned(), home.clone(), folder.to_owned());

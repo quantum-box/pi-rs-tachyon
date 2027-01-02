@@ -464,6 +464,8 @@ async fn first_words(mut errors: impl tokio::io::AsyncRead + Unpin) -> String {
 pub(crate) enum Start<'a> {
     Resume(Option<&'a Choice>),
     New(Option<&'a Choice>),
+    /// A copy of this conversation, under this name. Only Claude Code.
+    Fork(&'a str, Option<&'a str>, Option<&'a Choice>),
 }
 
 /// Start the process that advances a session for the phone. It asks the hub
@@ -486,7 +488,7 @@ pub(crate) fn spawn(
             command.arg(format!("--resume={id}"));
             model
         }
-        Start::New(model) => {
+        Start::New(model) | Start::Fork(_, _, model) => {
             command.arg("--session-id").arg(id);
             model
         }

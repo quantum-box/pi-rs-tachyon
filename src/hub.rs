@@ -46,6 +46,8 @@ const STARTING_CHILD: Duration = Duration::from_secs(120);
 /// How long the agent at the computer may take to accept a message. The phone
 /// waits for a minute.
 const ACCEPTING: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
+/// Tells the copy of a conversation from the one it was made of.
+const FORKED: &str = "（続き）";
 /// How long an accepted message may take to show in the conversation's file.
 const HANDED_RUN: Duration = Duration::from_secs(5);
 const UNUSED_SESSION: Duration = Duration::from_secs(30 * 60);
@@ -2915,6 +2917,81 @@ impl Hub {
         Some(None)
     }
 
+    /// Claude Code takes no message of its owner from another program. So a
+    /// phone that can follow goes on in a copy, and the conversation that is
+    /// open at the computer stays as it is. `None` when nothing is in the way.
+    fn fork(
+        &mut self,
+        phone: &str,
+        id: &Value,
+        session: &str,
+        params: &Value,
+        text: &str,
+        choice: Option<&Choice>,
+    ) -> Option<Option<Answer>> {
+        let live = self.sessions.get(session)?;
+        if params["fork"] != true
+            || live.agent.as_ref().map(Stored::agent) != Some(Agent::Claude)
+            || !matches!(live.driver, Driver::None)
+            || !self.catalog.roots.open().has(Agent::Claude, session)
+        {
+            return None;
+        }
+        if crate::claude::in_turn(&self.catalog.roots.claude, session) {
+            return Some(Some(Err((
+                "busy",
+                "コンピュータの Claude Code が作業中か、そこで返事を待っています。終わってから送ってください。".into(),
+            ))));
+        }
+        let (folder, path) = (live.folder.clone(), live.path.clone());
+        if !folder.is_dir() {
+            return Some(Some(Err((
+                "not_found",
+                "the folder of this session is gone".into(),
+            ))));
+        }
+        let mode = live.gate(&self.directory).mode();
+        let loaded = tokio::task::block_in_place(|| Live::load_agent(Agent::Claude, &path));
+        let mut transcript = match loaded {
+            Ok(loaded) => loaded.transcript,
+            Err(error) => return Some(Some(Err(("failed", error.to_string())))),
+        };
+        let name = live.summary()["title"]
+            .as_str()
+            .filter(|title| !title.is_empty())
+            .map(|title| format!("{}{FORKED}", title.trim_end_matches(FORKED)));
+        transcript.title.clone_from(&name);
+        transcript.notice(
+            "info",
+            "元の会話はコンピュータの Claude Code で開いたままです。ここからは、写した会話で続けます。元の会話には反映されません。",
+        );
+        let copy = uuid::Uuid::new_v4().to_string();
+        let start = Start::Fork(session, name.as_deref(), choice);
+        let sender = match self.spawn(&copy, &folder, start, Some(Agent::Claude)) {
+            Ok(sender) => sender,
+            Err(error) => return Some(Some(Err(("failed", error.to_string())))),
+        };
+        let first = FirstMessage {
+            phone: phone.to_owned(),
+            id: id.clone(),
+            text: text.to_owned(),
+            model: choice.cloned(),
+            mode: Some(mode),
+        };
+        self.created(
+            copy.clone(),
+            folder,
+            params,
+            sender,
+            Some(Agent::Claude),
+            first,
+        );
+        if let Some(live) = self.sessions.get_mut(&copy) {
+            live.transcript = transcript;
+        }
+        Some(None)
+    }
+
     fn handed_over(
         &mut self,
         session: &str,
@@ -2968,6 +3045,9 @@ impl Hub {
             return Some(Err(("busy", "this session is still starting".into())));
         }
         if let Some(answer) = self.hand_over(phone, id, session, text) {
+            return answer;
+        }
+        if let Some(answer) = self.fork(phone, id, session, params, text, choice.as_ref()) {
             return answer;
         }
         // A plain --resume can pick the first configured model even when
@@ -6981,6 +7061,43 @@ done
             )
             .await;
         assert_eq!(refused["error"]["code"], "invalid");
+        // A phone that can follow goes on in a copy, once the turn is over.
+        let mut follows = prompt.clone();
+        follows["fork"] = json!(true);
+        for status in ["busy", "waiting"] {
+            let state = json!({"pid":std::process::id(),"sessionId":id,"status":status});
+            std::fs::write(&note, state.to_string()).unwrap();
+            let refused = world
+                .asks(&owner, status, "session.prompt", follows.clone())
+                .await;
+            assert_eq!(refused["error"]["code"], "busy");
+        }
+        let state = json!({"pid":std::process::id(),"sessionId":id,"status":"idle"});
+        std::fs::write(&note, state.to_string()).unwrap();
+        let path = world.hub.sessions[&id].path.clone();
+        let before = std::fs::read(&path).unwrap();
+        let gate = world.hub.sessions[&id].gate(&world.hub.directory);
+        gate.set_mode(Mode::Confirm).unwrap();
+        let gone_on = world.asks(&owner, "fork", "session.prompt", follows).await;
+        let copy = gone_on["result"]["session"].as_str().unwrap().to_owned();
+        assert_ne!(copy, id, "{gone_on}");
+        let live = &world.hub.sessions[&copy];
+        assert_eq!(live.summary()["title"], "Earlier（続き）");
+        assert!(live.gate(&world.hub.directory).mode() == Mode::Confirm);
+        let shown = live.transcript.snapshot();
+        let kinds: Vec<_> = shown.iter().map(|item| item["kind"].clone()).collect();
+        assert_eq!(kinds[..3], ["user", "assistant", "notice"]);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(matches!(world.hub.sessions[&id].driver, Driver::None));
+        let args = std::fs::read_to_string(world._directory.path().join("args")).unwrap();
+        for part in [
+            &format!("--resume={id} --fork-session --session-id={copy}"),
+            "--name=Earlier（続き）",
+            "--model=claude-x",
+        ] {
+            assert!(args.contains(part), "{args}");
+        }
+
         std::fs::remove_file(note).unwrap();
         let taken = world.asks(&owner, "4", "session.prompt", prompt).await;
         assert!(taken["error"].is_null(), "{taken}");
