@@ -318,7 +318,7 @@ pending queue. It does not delete entries already received by Tachyon.
   first if they should not reach this Mac any more.
 
 The phone continues a session that no terminal has open, and starts new ones in
-folders where you have used pi-rs. The Mac must be awake. On a server that no
+folders where you have used pi-rs, or in folders added from the app. The Mac must be awake. On a server that no
 one opens `pi` on, run `pi-remote start` after each restart; it fails while no
 phone is paired. While the phone's turn
 runs in such a session, the terminal cannot open it.
