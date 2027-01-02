@@ -5,6 +5,8 @@ use pi_rs_core::{Error, Result};
 const PROLOGUE: &[u8] = b"pi-remote-v1";
 const PAIRING: &str = "Noise_XXpsk3_25519_ChaChaPoly_SHA256";
 const PAIRED: &str = "Noise_KK_25519_ChaChaPoly_SHA256";
+const JOIN: &[u8] = b"pi-remote-join-v1";
+const NO_SECRET: [u8; 32] = [0; 32];
 const FRAME_LIMIT: usize = 65_535;
 const CHUNK: usize = 65_000;
 const MESSAGE_LIMIT: usize = 8 * 1024 * 1024;
@@ -46,7 +48,22 @@ pub(crate) fn parse_key(text: &str) -> Option<[u8; 32]> {
 }
 
 /// The Mac's side of a handshake. The phone always speaks first.
-pub(crate) struct Handshake(Box<snow::HandshakeState>);
+pub(crate) struct Handshake {
+    state: Box<snow::HandshakeState>,
+    asks: Asks,
+}
+
+/// What a phone that this Mac does not know may come for.
+#[derive(Clone, Copy, PartialEq)]
+enum Asks {
+    /// Nothing: it has to be one of the phones that are paired.
+    Nothing,
+    /// To be let in by a phone that is already paired, without a code.
+    OnlyToJoin,
+    /// That, or to pair with the secret of a code.
+    ToPairOrJoin,
+    Joins,
+}
 
 /// One step of the handshake: what to send back, and what the phone said.
 pub(crate) struct Step {
@@ -55,13 +72,20 @@ pub(crate) struct Step {
 }
 
 impl Handshake {
-    pub fn pairing(private: &[u8], secret: &[u8; 32]) -> Result<Self> {
+    /// Without a secret, the phone can only ask to join.
+    pub fn pairing(private: &[u8], secret: Option<&[u8; 32]>) -> Result<Self> {
         snow::Builder::new(PAIRING.parse().map_err(failed)?)
             .prologue(PROLOGUE)
             .and_then(|builder| builder.local_private_key(private))
-            .and_then(|builder| builder.psk(3, secret))
+            .and_then(|builder| builder.psk(3, secret.unwrap_or(&NO_SECRET)))
             .and_then(snow::Builder::build_responder)
-            .map(|state| Self(Box::new(state)))
+            .map(|state| Self {
+                state: Box::new(state),
+                asks: match secret {
+                    Some(_) => Asks::ToPairOrJoin,
+                    None => Asks::OnlyToJoin,
+                },
+            })
             .map_err(failed)
     }
 
@@ -71,7 +95,10 @@ impl Handshake {
             .and_then(|builder| builder.local_private_key(private))
             .and_then(|builder| builder.remote_public_key(phone))
             .and_then(snow::Builder::build_responder)
-            .map(|state| Self(Box::new(state)))
+            .map(|state| Self {
+                state: Box::new(state),
+                asks: Asks::Nothing,
+            })
             .map_err(failed)
     }
 
@@ -80,37 +107,109 @@ impl Handshake {
             return Err(Error::Config("oversized handshake".into()));
         }
         let mut buffer = vec![0; FRAME_LIMIT];
-        let length = self.0.read_message(frame, &mut buffer).map_err(failed)?;
+        let length = self
+            .state
+            .read_message(frame, &mut buffer)
+            .map_err(failed)?;
         let payload = buffer[..length].to_vec();
-        let reply = if self.0.is_handshake_finished() {
+        if matches!(self.asks, Asks::OnlyToJoin | Asks::ToPairOrJoin)
+            && !self.state.is_handshake_finished()
+        {
+            let said = serde_json::from_slice::<serde_json::Value>(&payload).unwrap_or_default();
+            if said["join"] == 1 {
+                // No secret vouches for this phone: only the digits of `Join`
+                // and the owner do.
+                self.state.set_psk(3, &NO_SECRET).map_err(failed)?;
+                self.asks = Asks::Joins;
+            } else if self.asks == Asks::OnlyToJoin {
+                return Err(Error::Config("no code is shown".into()));
+            }
+        }
+        // Older versions say nothing here, so the phone can tell them apart.
+        let says: &[u8] = if self.joins() { br#"{"join":1}"# } else { &[] };
+        let reply = if self.state.is_handshake_finished() {
             None
         } else {
-            let length = self.0.write_message(&[], &mut buffer).map_err(failed)?;
+            let length = self
+                .state
+                .write_message(says, &mut buffer)
+                .map_err(failed)?;
             Some(buffer[..length].to_vec())
         };
         Ok(Step { reply, payload })
     }
 
+    /// Whether the phone came without a code.
+    pub fn joins(&self) -> bool {
+        self.asks == Asks::Joins
+    }
+
+    pub fn hash(&self) -> Vec<u8> {
+        self.state.get_handshake_hash().to_vec()
+    }
+
     pub fn finished(&self) -> bool {
-        self.0.is_handshake_finished()
+        self.state.is_handshake_finished()
     }
 
     /// Six digits that differ if someone stands between the two devices.
     pub fn code(&self) -> String {
-        let hash = self.0.get_handshake_hash();
-        let number = u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]);
-        format!("{:06}", number % 1_000_000)
+        digits(self.state.get_handshake_hash())
     }
 
     pub fn phone_key(&self) -> Option<String> {
-        self.0.get_remote_static().map(hex)
+        self.state.get_remote_static().map(hex)
     }
 
     pub fn into_channel(self) -> Result<Channel> {
         Ok(Channel {
-            state: Box::new(self.0.into_transport_mode().map_err(failed)?),
+            state: Box::new(self.state.into_transport_mode().map_err(failed)?),
             partial: Vec::new(),
         })
+    }
+}
+
+fn digits(hash: &[u8]) -> String {
+    let number = u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]);
+    format!("{:06}", number % 1_000_000)
+}
+
+fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(JOIN);
+    parts.iter().for_each(|part| hash.update(part));
+    hash.finalize().into()
+}
+
+/// The digits of a device that came without a code. Someone between the two
+/// devices sees two handshakes, and could try keys until both end in the same
+/// digits. So the device first commits to a number that it shows only after
+/// it has this computer's: by then neither can be chosen any more.
+pub(crate) struct Join {
+    hash: Vec<u8>,
+    committed: [u8; 32],
+    own: [u8; 32],
+}
+
+impl Join {
+    pub fn new(hash: Vec<u8>, committed: [u8; 32], own: [u8; 32]) -> Self {
+        Self {
+            hash,
+            committed,
+            own,
+        }
+    }
+
+    /// The number that the phone may see once it has committed to its own.
+    pub fn own(&self) -> String {
+        hex(&self.own)
+    }
+
+    /// Nothing if this is not the number that the phone had committed to.
+    pub fn code(&self, shown: &[u8; 32]) -> Option<String> {
+        (sha256(&[shown]) == self.committed)
+            .then(|| digits(&sha256(&[&self.hash, shown, &self.own])))
     }
 }
 
@@ -203,6 +302,18 @@ pub(crate) mod tests {
             .unwrap();
     }
 
+    pub(crate) fn channel(client: snow::HandshakeState) -> Channel {
+        Channel {
+            state: Box::new(client.into_transport_mode().unwrap()),
+            partial: Vec::new(),
+        }
+    }
+
+    /// What a phone commits to before it shows this number.
+    pub(crate) fn commitment(number: &[u8; 32]) -> String {
+        hex(&sha256(&[number]))
+    }
+
     fn connected() -> (Channel, Channel) {
         let (mac, phone_keys) = (generate().unwrap(), generate().unwrap());
         let mut host =
@@ -216,20 +327,14 @@ pub(crate) mod tests {
         let step = host.receive(&write(&mut client, &[])).unwrap();
         read(&mut client, &step.reply.unwrap());
         assert!(host.finished());
-        (
-            host.into_channel().unwrap(),
-            Channel {
-                state: Box::new(client.into_transport_mode().unwrap()),
-                partial: Vec::new(),
-            },
-        )
+        (host.into_channel().unwrap(), channel(client))
     }
 
     #[test]
     fn pairing_agrees_on_the_code_and_the_keys() {
         let (mac, phone_keys) = (generate().unwrap(), generate().unwrap());
         let secret = [7; 32];
-        let mut host = Handshake::pairing(&mac.private, &secret).unwrap();
+        let mut host = Handshake::pairing(&mac.private, Some(&secret)).unwrap();
         let mut client = phone(&phone_keys.private, None, Some(&secret));
         let step = host.receive(&write(&mut client, &[])).unwrap();
         read(&mut client, &step.reply.unwrap());
@@ -249,11 +354,50 @@ pub(crate) mod tests {
     #[test]
     fn pairing_without_the_secret_from_the_code_fails() {
         let (mac, phone_keys) = (generate().unwrap(), generate().unwrap());
-        let mut host = Handshake::pairing(&mac.private, &[7; 32]).unwrap();
+        let mut host = Handshake::pairing(&mac.private, Some(&[7; 32])).unwrap();
         let mut client = phone(&phone_keys.private, None, Some(&[8; 32]));
         let step = host.receive(&write(&mut client, &[])).unwrap();
         read(&mut client, &step.reply.unwrap());
         assert!(host.receive(&write(&mut client, &[])).is_err());
+    }
+
+    #[test]
+    fn without_a_code_a_phone_can_only_ask_to_join() {
+        for secret in [None, Some(&[7; 32])] {
+            let (mac, phone_keys) = (generate().unwrap(), generate().unwrap());
+            let mut host = Handshake::pairing(&mac.private, secret).unwrap();
+            let mut client = phone(&phone_keys.private, None, Some(&NO_SECRET));
+            let step = host.receive(&write(&mut client, br#"{"join":1}"#)).unwrap();
+            let mut said = vec![0; FRAME_LIMIT];
+            let length = client
+                .read_message(&step.reply.unwrap(), &mut said)
+                .unwrap();
+            assert_eq!(&said[..length], br#"{"join":1}"#);
+            host.receive(&write(&mut client, &[])).unwrap();
+            assert!(host.finished() && host.joins());
+            assert_eq!(host.hash(), client.get_handshake_hash());
+        }
+        // The fixed secret of joining does not pass for that of a code.
+        let (mac, phone_keys) = (generate().unwrap(), generate().unwrap());
+        let mut host = Handshake::pairing(&mac.private, Some(&[7; 32])).unwrap();
+        let mut client = phone(&phone_keys.private, None, Some(&NO_SECRET));
+        let step = host.receive(&write(&mut client, &[])).unwrap();
+        read(&mut client, &step.reply.unwrap());
+        assert!(host.receive(&write(&mut client, &[])).is_err());
+        let mut host = Handshake::pairing(&mac.private, None).unwrap();
+        let mut client = phone(&phone_keys.private, None, Some(&NO_SECRET));
+        assert!(host.receive(&write(&mut client, &[])).is_err());
+    }
+
+    #[test]
+    fn the_digits_of_a_join_follow_every_part() {
+        // The apps check the same example.
+        let join = |hash: u8, own: u8| Join::new(vec![hash; 32], sha256(&[&[2; 32]]), [own; 32]);
+        let code = join(1, 3).code(&[2; 32]).unwrap();
+        assert_eq!(code, "895252");
+        assert_ne!(join(4, 3).code(&[2; 32]).unwrap(), code);
+        assert_ne!(join(1, 4).code(&[2; 32]).unwrap(), code);
+        assert_eq!(join(1, 3).code(&[5; 32]), None, "another number");
     }
 
     #[test]
