@@ -235,6 +235,8 @@ The optional `model_selection` flag enables `models.forFolder` and the two
 The selected model is a (provider, id) pair. The request id is outside
 `params`. A Mac without the flag can still change ordinary models through
 `models.list` and `session.model`.
+Amazon Bedrock is listed only when pi has AWS credentials for it, or while the
+conversation uses it.
 
 The optional `mode_selection` flag allows `mode` (`ai`, `auto` or `confirm`)
 in both ways to create. The Mac applies it before the first message. `auto`

@@ -3263,7 +3263,12 @@ impl Hub {
         plan: tokio::task::JoinHandle<Option<Value>>,
     ) {
         let inputs = self.inputs.clone();
+        let (pi, directory) = (self.pi.clone(), self.directory.clone());
         tokio::spawn(async move {
+            let current = general
+                .as_ref()
+                .and_then(|list| list["current"]["provider"].as_str().map(str::to_owned));
+            let general = models::connected(&pi, &directory, general, current.as_deref()).await;
             let answer = Ok(models::combined(general, plan.await.ok().flatten()));
             let _ = inputs.send(Input::Finished { phone, id, answer });
         });
@@ -3280,8 +3285,13 @@ impl Hub {
         let (inputs, phone, id) = (self.inputs.clone(), phone.to_owned(), id.clone());
         let (pi, directory) = (self.pi.clone(), self.directory.clone());
         tokio::spawn(async move {
+            let used = current.as_ref().map(|(provider, _)| provider.as_str());
+            let general = async {
+                let listed = models::for_folder(&pi, &folder).await;
+                models::connected(&pi, &folder, listed, used).await
+            };
             let (general, account, claude, codex, antigravity) = tokio::join!(
-                models::for_folder(&pi, &folder),
+                general,
                 models::chatgpt(&pi, &directory),
                 programs.models(Agent::Claude, &directory),
                 programs.models(Agent::Codex, &directory),
