@@ -196,14 +196,15 @@ missing or repeated name.
 
 `hello` tells `instance`, a string that changes when the background process
 restarts. If it changed, the phone must not repeat a mutating action, including
-either form of create or prompt, model changes, archiving, deleting and
-answers to approvals.
+either form of create or prompt, model changes, archiving, deleting, adding
+folders and answers to approvals.
 It reads the session again and asks the
 person to check.
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name","new_worktree"?}],"model_selection":true,"mode_selection":true,"session_archive":true,"join":true,"allow_always":true,"workspace_vm":bool}` |
+| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name","new_worktree"?}],"model_selection":true,"mode_selection":true,"session_archive":true,"join":true,"allow_always":true,"folder_add":true,"workspace_vm":bool}` |
+| `folders.add` | `{"folder"}` | `{"folders":[...]}`; adds an absolute folder of this Mac to `hello`'s folders and keeps it after a restart. `not_found` when it does not exist, `invalid` for a relative path or the root folder. Only with `"folder_add":true` in `hello` |
 | `sessions.list` | `{"archived"?:bool}` | `{"sessions":[Session]}`, newest first, at most 100; only archived ones with `archived: true`, only the others without |
 | `session.open` | `{"session","epoch"?,"after"?}` | see below |
 | `session.close` | `{"session"}` | `{}` |

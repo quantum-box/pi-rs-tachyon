@@ -166,6 +166,50 @@ impl Archive {
     }
 }
 
+/// Folders the owner added from the app. They can start a conversation even
+/// before pi-rs has used them, and stay after a restart.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Folders(Vec<PathBuf>);
+
+impl Folders {
+    pub fn load(directory: &Path) -> Result<Self> {
+        match std::fs::read(directory.join("folders.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Self)
+                .map_err(|_| Error::Config("the list of folders is damaged".into())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn list(&self) -> &[PathBuf] {
+        &self.0
+    }
+
+    pub fn contains(&self, folder: &Path) -> bool {
+        self.0.iter().any(|known| known == folder)
+    }
+
+    /// Adds `folder` and keeps the list in `folders.json`. Returns whether it was new.
+    pub fn add(&mut self, directory: &Path, folder: &Path) -> Result<bool> {
+        if self.contains(folder) {
+            return Ok(false);
+        }
+        let mut next = self.0.clone();
+        next.push(folder.to_path_buf());
+        prepare(directory)?;
+        let mut file = tempfile::Builder::new()
+            .prefix(".folders")
+            .tempfile_in(directory)?;
+        serde_json::to_writer(&mut file, &next)?;
+        file.as_file().sync_all()?;
+        file.persist(directory.join("folders.json"))
+            .map_err(|error| Error::Io(error.error))?;
+        self.0 = next;
+        Ok(true)
+    }
+}
+
 pub(crate) fn prepare(directory: &Path) -> Result<()> {
     std::fs::create_dir_all(directory)?;
     #[cfg(unix)]

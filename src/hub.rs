@@ -323,6 +323,7 @@ impl List {
 struct Hub {
     directory: PathBuf,
     account: Account,
+    folders: store::Folders,
     host: Option<Host>,
     jobs: Jobs,
     workspace: Workspace,
@@ -435,12 +436,14 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
     let (wanted, wants) = watch::channel(None);
     let (relay, said) = mpsc::unbounded_channel();
     tokio::spawn(stay_connected(account.clone(), wants, said, inputs.clone()));
+    let folders = store::Folders::load(&directory)?;
     let mut hub = Hub {
         workspace: Workspace::new(workspace::Garden::system(), host.as_ref()),
         workspace_needs_inventory: false,
         jobs: Jobs::load(&directory, host.as_ref()),
         directory,
         account,
+        folders,
         host,
         wanted,
         relay,
@@ -2052,6 +2055,7 @@ impl Hub {
                 | "approval.answer"
                 | "rules.remove"
                 | "join.answer"
+                | "folders.add"
         ) || (method == "session.app" && request["params"]["action"] == "call")
         {
             let replies = self.replies.entry(phone.to_owned()).or_default();
@@ -2153,6 +2157,7 @@ impl Hub {
                     return Some(Err(("invalid", "update pi-rs or the app".into())));
                 }
                 let catalog = self.catalog.clone();
+                let added = self.folders.list().to_vec();
                 let label = self.host.as_ref().map(|host| host.label.clone());
                 let instance = self.instance.clone();
                 let garden = self.workspace.garden.clone();
@@ -2162,35 +2167,13 @@ impl Hub {
                 // The next sweep looks at the battery and tells it.
                 (self.power, self.power_read) = (None, None);
                 self.beside(phone, id, move || {
-                    let mut folders: Vec<PathBuf> = Vec::new();
-                    for known in sessions(&catalog) {
-                        // No session starts in the clone of a Bot's work.
-                        if known.bot.is_some() {
-                            continue;
-                        }
-                        if !folders.contains(&known.folder) && known.folder.is_dir() {
-                            folders.push(known.folder);
-                        }
-                        if folders.len() == 30 {
-                            break;
-                        }
-                    }
-                    let folders: Vec<_> = folders
-                        .iter()
-                        .map(|folder| {
-                            let mut row =
-                                json!({"path":folder,"name":session::folder_name(folder)});
-                            if repository::has_git(folder) {
-                                row["new_worktree"] = json!(true);
-                            }
-                            row
-                        })
-                        .collect();
                     Ok(json!({
                         "protocol":1,"instance":instance,"label":label,"aiReview":true,
-                        "version":env!("CARGO_PKG_VERSION"),"folders":folders,
+                        "version":env!("CARGO_PKG_VERSION"),
+                        "folders":folder_entries(&added, &catalog),
                         "model_selection":true,"mode_selection":true,
                         "session_archive":true,"join":true,"allow_always":true,
+                        "folder_add":true,
                         "workspace_vm":garden.is_some_and(|garden|garden.available())
                     }))
                 })
@@ -2231,6 +2214,7 @@ impl Hub {
             }
             "session.abort" => Some(self.abort(&session)),
             "models.list" => self.models(phone, id, &session),
+            "folders.add" => Some(self.add_folder(params)),
             "models.forFolder" => {
                 let folder = match self.known_folder(params) {
                     Ok(folder) => folder,
@@ -2534,10 +2518,40 @@ impl Hub {
                 .iter()
                 .any(|known| known.bot.is_none() && known.folder == folder)
         });
-        if !known || !folder.is_dir() {
+        let folder = if known {
+            folder
+        } else {
+            match std::fs::canonicalize(&folder) {
+                Ok(canonical) if self.folders.contains(&canonical) => canonical,
+                _ => return Err(("not_found", "this folder is not available".into())),
+            }
+        };
+        if !folder.is_dir() {
             return Err(("not_found", "this folder is not available".into()));
         }
         Ok(folder)
+    }
+
+    /// Lets a paired phone add a folder of this Mac as a place to start a session.
+    fn add_folder(&mut self, params: &Value) -> Answer {
+        let raw = params["folder"].as_str().unwrap_or_default();
+        let path = PathBuf::from(raw);
+        if raw.is_empty() || !path.is_absolute() {
+            return Err(("invalid", "the folder must be an absolute path".into()));
+        }
+        let folder = std::fs::canonicalize(&path)
+            .map_err(|_| ("not_found", "this folder is not available".into()))?;
+        if !folder.is_dir() {
+            return Err(("invalid", "this is not a folder".into()));
+        }
+        if folder.parent().is_none() {
+            return Err(("invalid", "the root folder cannot be used".into()));
+        }
+        self.folders
+            .add(&self.directory, &folder)
+            .map_err(|error| ("failed", error.to_string()))?;
+        let catalog = self.catalog.clone();
+        Ok(json!({"folders": folder_entries(self.folders.list(), &catalog)}))
     }
 
     fn create(
@@ -4435,6 +4449,40 @@ fn dated(path: PathBuf) -> Option<(SystemTime, PathBuf)> {
 }
 
 /// Stored sessions, newest first. A file is read again only when it changed.
+/// The folders a phone can choose, with the ones the owner added first.
+fn folder_entries(added: &[PathBuf], catalog: &Catalog) -> Vec<Value> {
+    let mut folders: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let key = |folder: &Path| std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    for folder in added {
+        if folder.is_dir() && !seen.contains(&key(folder)) {
+            seen.push(key(folder));
+            folders.push(folder.clone());
+        }
+    }
+    for known in sessions(catalog) {
+        // No session starts in the clone of a Bot's work.
+        if known.bot.is_some() {
+            continue;
+        }
+        if known.folder.is_dir() && !seen.contains(&key(&known.folder)) {
+            seen.push(key(&known.folder));
+            folders.push(known.folder);
+        }
+    }
+    folders.truncate(30);
+    folders
+        .iter()
+        .map(|folder| {
+            let mut row = json!({"path":folder,"name":session::folder_name(folder)});
+            if repository::has_git(folder) {
+                row["new_worktree"] = json!(true);
+            }
+            row
+        })
+        .collect()
+}
+
 fn sessions(catalog: &Catalog) -> Vec<Known> {
     let root = store::agent_dir().join("sessions");
     let mut files: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(&root)
@@ -4611,6 +4659,7 @@ mod tests {
                 jobs: Jobs::load(&directory.path().join("remote"), Some(&host)),
                 directory: directory.path().join("remote"),
                 account: Account::new().unwrap(),
+                folders: store::Folders::default(),
                 host: Some(host),
                 wanted,
                 relay,
@@ -7179,6 +7228,51 @@ done
         assert!(args.contains("--permission-mode=default"));
         // Nobody answered the trust question for this folder.
         assert!(args.contains("--setting-sources=user"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_adds_a_folder_and_starts_a_session_there() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        let folder = world._directory.path().canonicalize().unwrap().join("work");
+        std::fs::create_dir(&folder).unwrap();
+        // No conversation used it yet, so the Mac does not offer it.
+        assert_eq!(
+            world
+                .hub
+                .known_folder(&json!({"folder":folder}))
+                .unwrap_err()
+                .0,
+            "not_found"
+        );
+
+        let answer = world
+            .asks(&owner, "add", "folders.add", json!({"folder":folder}))
+            .await;
+        assert_eq!(answer["result"]["folders"][0]["path"], json!(folder));
+        assert!(world.hub.known_folder(&json!({"folder":folder})).is_ok());
+        // The folder stays for the next process.
+        let saved = store::Folders::load(&world.hub.directory).unwrap();
+        assert!(saved.contains(&folder));
+
+        let hello = json!({"id":"hello","method":"hello","params":{"protocol":1}});
+        world.hub.request(1, &owner.key, &hello);
+        let offered = loop {
+            match world._inputs.recv().await.unwrap() {
+                Input::Finished { id, answer, .. } if id == "hello" => {
+                    break answer.unwrap();
+                }
+                other => world.hub.handle(other),
+            }
+        };
+        assert_eq!(offered["folders"][0]["path"], json!(folder));
+        assert_eq!(offered["folder_add"], true);
+
+        let root = world
+            .asks(&owner, "root", "folders.add", json!({"folder":"/"}))
+            .await;
+        assert_eq!(root["error"]["code"], "invalid");
     }
 
     /// What `hello` says about a new worktree for the first folder.
