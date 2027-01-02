@@ -103,8 +103,12 @@ app-server sign-in [for commercial or hosted services](https://learn.chatgpt.com
   the sandbox without asking on the phone too. Codex offers no way to turn
   these rules off for one conversation. Remove the ones that are too broad.
   The same holds for a single MCP tool that you set to run without asking.
-- A conversation that is open in Codex on the computer can be read while it
-  runs. Close it there before you continue it on the phone.
+- You can send to a conversation that is open in Codex on the computer, such as
+  in the ChatGPT app, while Codex is not working on it. That Codex takes the
+  message from its queue, usually within ten seconds, and runs it **with the
+  model and the permissions that are set there**. The modes of the phone do not
+  apply, and questions appear on the computer only. A message that is not taken
+  within 20 seconds is withdrawn. While Codex works, the phone reads along.
 - Codex's questions with choices, forms of MCP servers and interactive commands
   are not available from the phone.
 - The list shows the 50 newest conversations, without those that other

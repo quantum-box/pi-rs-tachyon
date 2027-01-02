@@ -40,6 +40,11 @@ const PAIRING_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const IDLE_CHILD: Duration = Duration::from_secs(10);
 /// A busy computer can take a while to start one.
 const STARTING_CHILD: Duration = Duration::from_secs(120);
+/// How long the agent at the computer may take to accept a message. The phone
+/// waits for a minute.
+const ACCEPTING: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
+/// How long an accepted message may take to show in the conversation's file.
+const HANDED_RUN: Duration = Duration::from_secs(5);
 const UNUSED_SESSION: Duration = Duration::from_secs(30 * 60);
 const REMEMBERED: usize = 512;
 const TEXT_LIMIT: usize = 256 * 1024;
@@ -75,6 +80,13 @@ enum Input {
         phone: String,
         id: Value,
         answer: Answer,
+    },
+    /// The Codex that has the session open accepted a phone's message, or not.
+    HandedOver {
+        session: String,
+        phone: String,
+        id: Value,
+        result: std::result::Result<(), String>,
     },
     PairingReady(u64, std::result::Result<Host, String>),
     Paired(u64, u32, std::result::Result<store::Client, String>),
@@ -565,6 +577,12 @@ impl Hub {
                 self.begun(first, &params, folder, begun);
             }
             Input::Finished { phone, id, answer } => self.answer(&phone, &id, answer),
+            Input::HandedOver {
+                session,
+                phone,
+                id,
+                result,
+            } => self.handed_over(&session, &phone, &id, result),
             Input::PairingReady(local, result) => self.pairing_ready(local, result),
             Input::Paired(local, peer, result) => self.paired(local, peer, result),
         }
@@ -2337,6 +2355,73 @@ impl Hub {
         Ok(())
     }
 
+    /// Codex can take a message for a conversation that it has open at the
+    /// computer. `None` when this process advances the session itself.
+    fn hand_over(
+        &mut self,
+        phone: &str,
+        id: &Value,
+        session: &str,
+        text: &str,
+    ) -> Option<Option<Answer>> {
+        let live = self.sessions.get(session)?;
+        if live.agent.as_ref().map(Stored::agent) != Some(Agent::Codex)
+            || !matches!(live.driver, Driver::None)
+            || !self.catalog.roots.open().has(Agent::Codex, session)
+        {
+            return None;
+        }
+        if live.running {
+            return Some(Some(Err((
+                "busy",
+                "コンピュータの Codex が作業中です。終わってから送ってください。".into(),
+            ))));
+        }
+        let program = match self.programs.path(Agent::Codex) {
+            Ok(program) => program.to_owned(),
+            Err(error) => return Some(Some(Err(("failed", error.to_string())))),
+        };
+        let (folder, file) = (live.folder.clone(), live.path.clone());
+        let text = text.to_owned();
+        let (inputs, session) = (self.inputs.clone(), session.to_owned());
+        let (phone, id) = (phone.to_owned(), id.clone());
+        tokio::spawn(async move {
+            let result =
+                codex::hand_over(&program, &folder, &session, &file, &text, ACCEPTING).await;
+            let _ = inputs.send(Input::HandedOver {
+                session,
+                phone,
+                id,
+                result,
+            });
+        });
+        Some(None)
+    }
+
+    fn handed_over(
+        &mut self,
+        session: &str,
+        phone: &str,
+        id: &Value,
+        result: std::result::Result<(), String>,
+    ) {
+        if result.is_ok()
+            && let Ok(live) = self.live(session)
+        {
+            live.handed = Some(Instant::now());
+            live.used = Instant::now();
+            live.notices.for_phone = true;
+            if !std::mem::replace(&mut live.explained, true) {
+                live.transcript.notice(
+                    "info",
+                    "コンピュータで開いている Codex が受け取りました。モデルと許可は、そちらの設定で動きます。確認が必要なときは、コンピュータの画面に出ます。",
+                );
+            }
+        }
+        let answer = result.map(|()| json!({}));
+        self.answer(phone, id, answer.map_err(|reason| ("failed", reason)));
+    }
+
     fn prompt(
         &mut self,
         phone: &str,
@@ -2356,6 +2441,9 @@ impl Hub {
         }
         if self.starting.contains_key(session) {
             return Some(Err(("busy", "this session is still starting".into())));
+        }
+        if let Some(answer) = self.hand_over(phone, id, session, text) {
+            return answer;
         }
         // A plain --resume can pick the first configured model even when
         // the file holds the last choice. Use only a checked selection.
@@ -2594,6 +2682,12 @@ impl Hub {
             return Some(Err((
                 "invalid",
                 "start a new conversation to change between pi, Claude Code and Codex".into(),
+            )));
+        }
+        if live.elsewhere && live.agent.as_ref().map(Stored::agent) == Some(Agent::Codex) {
+            return Some(Err((
+                "failed",
+                "コンピュータの Codex で開いている間は、モデルもそちらで選んでください。".into(),
             )));
         }
         if live.agent.is_some() && matches!(live.driver, Driver::None) {
@@ -3227,6 +3321,13 @@ impl Hub {
                 } => Some(open.session.clone()),
                 _ => None,
             })
+            // Its phone wants to hear when the work is done.
+            .chain(
+                self.sessions
+                    .values()
+                    .filter(|live| live.handed.is_some())
+                    .map(|live| live.id.clone()),
+            )
             .collect();
         self.follow_bots(&watched);
         self.follow_agents(&watched);
@@ -3347,6 +3448,15 @@ impl Hub {
             if std::mem::replace(&mut live.running, running) != running {
                 live.emit_state();
                 changed = true;
+            }
+            // The file tells of the run a moment after the message was accepted.
+            if !running
+                && live
+                    .handed
+                    .is_some_and(|handed| handed.elapsed() > HANDED_RUN)
+            {
+                live.handed = None;
+                live.notices.run_ended();
             }
             if applied == Applied::Rebuild {
                 self.rebuild(id);
@@ -3708,6 +3818,8 @@ mod tests {
             self.hub.locals.insert(1, sender);
             let mut live = Live {
                 elsewhere: false,
+                handed: None,
+                explained: false,
                 agent: None,
                 id: "s".into(),
                 path: "/s.jsonl".into(),
@@ -6422,6 +6534,16 @@ while read -r line; do
     *'"method":"account/read"'*) answer '{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}';;
     *'"method":"model/list"'*) answer '{"data":[{"model":"gpt","displayName":"GPT"},{"model":"old","hidden":true}]}';;
     *'"method":"config/read"'*) answer '{"config":{"mcp_servers":{"mail":{}}}}';;
+    *'"method":"thread/queue/add"'*)
+      own=$(printf '%s\n' "$line" | sed 's/.*"clientUserMessageId":"\([^"]*\)".*/\1/')
+      if [ -e "$here/takes" ] && [ ! -e "$here/removes" ]; then
+        for file in "$here"/codex-home/sessions/*/*/*/*; do echo '{"client_id":"'$own'"}' >> "$file"; done
+      fi
+      answer '{"queuedSubmission":{"id":"q"}}';;
+    *'"method":"thread/queue/list"'*)
+      if [ -e "$here/takes" ]; then answer '{"data":[],"nextCursor":null}'; else answer '{"data":[{"id":"q"}],"nextCursor":null}'; fi;;
+    *'"method":"thread/queue/delete"'*)
+      if [ -e "$here/takes" ]; then answer '{"deleted":false}'; else answer '{"deleted":true}'; fi;;
     *'"method":"thread/'*)
       case "$line" in *'"threadId":"'*) thread=$(printf '%s\n' "$line" | sed 's/.*"threadId":"\([^"]*\)".*/\1/');; esac
       answer '{"thread":{"id":"'$thread'","path":"'"$here"'/codex-home/rollout"},"model":"gpt","approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"'"$(cat "$here/sandbox" 2>/dev/null || echo readOnly)"'","networkAccess":false}}';;
@@ -6559,7 +6681,64 @@ done
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_conversation_of_codex_continues_unless_the_computer_has_it() {
+    async fn what_the_codex_at_the_computer_accepts_runs_there() {
+        let owner = phone();
+        let (mut world, folder, id) = with_codex(&owner);
+        let base = folder.parent().unwrap().to_owned();
+        let lock = world.hub.catalog.roots.codex.clone();
+        let lock = std::fs::File::create(lock.join(format!("thread-writer-locks/{id}.lock")));
+        let lock = lock.unwrap();
+        lock.lock().unwrap();
+        let prompt = json!({"session":id,"text":"More","aiReview":true});
+        // Nobody takes it, so it must not stay behind and run later.
+        let refused = world
+            .asks(&owner, "1", "session.prompt", prompt.clone())
+            .await;
+        assert_eq!(refused["error"]["code"], "failed", "{refused}");
+        let heard = || std::fs::read_to_string(base.join("codex-heard")).unwrap();
+        assert!(heard().contains("thread/queue/delete"));
+        assert!(world.hub.sessions[&id].handed.is_none());
+
+        std::fs::write(base.join("takes"), "").unwrap();
+        for request in ["2", "3"] {
+            let taken = world
+                .asks(&owner, request, "session.prompt", prompt.clone())
+                .await;
+            assert!(taken["error"].is_null(), "{taken}");
+        }
+        assert!(!heard().contains("thread/resume") && !heard().contains("turn/start"));
+        let live = world.hub.sessions.get_mut(&id).unwrap();
+        assert!(matches!(live.driver, Driver::None) && live.notices.for_phone);
+        let shown = live.transcript.snapshot();
+        let told = shown.iter().filter(|item| item["kind"] == "notice");
+        assert_eq!(told.count(), 1);
+        // The phone hears of the end, also when it looks away.
+        live.handed = Some(Instant::now() - HANDED_RUN * 2);
+        world.hub.follow_agents(std::slice::from_ref(&id));
+        let live = &world.hub.sessions[&id];
+        assert!(live.handed.is_none() && !live.notices.for_phone);
+        // Somebody removed it from the queue at the computer.
+        std::fs::write(base.join("removes"), "").unwrap();
+        let refused = world
+            .asks(&owner, "6", "session.prompt", prompt.clone())
+            .await;
+        assert_eq!(refused["error"]["code"], "failed", "{refused}");
+
+        let model = json!({"session":id,"provider":codex::PROVIDER,"id":"other"});
+        let refused = world.asks(&owner, "4", "session.model", model).await;
+        assert_eq!(refused["error"]["code"], "failed");
+        // While it works, a message could wait for hours.
+        let path = world.hub.sessions[&id].path.clone();
+        let started = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}});
+        let mut stored = std::fs::read_to_string(&path).unwrap();
+        stored.push_str(&format!("{started}\n"));
+        std::fs::write(&path, stored).unwrap();
+        let refused = world.asks(&owner, "5", "session.prompt", prompt).await;
+        assert_eq!(refused["error"]["code"], "busy", "{refused}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversation_of_codex_is_kept_while_the_computer_has_it() {
         let owner = phone();
         let (mut world, _, id) = with_codex(&owner);
         let home = world.hub.catalog.roots.codex.clone();
@@ -6574,11 +6753,6 @@ done
         let lock = home.join(format!("thread-writer-locks/{id}.lock"));
         let lock = std::fs::File::create(lock).unwrap();
         lock.lock().unwrap();
-        let prompt = json!({"session":id,"text":"More","aiReview":true});
-        let refused = world
-            .asks(&owner, "1", "session.prompt", prompt.clone())
-            .await;
-        assert_eq!(refused["error"]["message"], Agent::Codex.open());
         let refused = world
             .asks(&owner, "2", "session.delete", json!({"session":id}))
             .await;
