@@ -17,7 +17,7 @@ use crate::account::Account;
 use crate::agent::{self, Agent, Programs, Roots, Stored};
 use crate::approval::{self, Decision};
 use crate::bot::{self, Bot};
-use crate::cipher::{Channel, Handshake};
+use crate::cipher::{Channel, Handshake, Join};
 use crate::codex;
 use crate::codex_hook;
 use crate::gate::{Gate, Mode};
@@ -54,6 +54,11 @@ const TEXT_LIMIT: usize = 256 * 1024;
 /// Terminals that already run find this process within this time.
 const TERMINALS_ARRIVE: Duration = Duration::from_secs(6);
 const MOST_SHAKING: usize = 8;
+/// How long a phone that came without a code waits for a yes on another one.
+const JOIN_LIFETIME: Duration = Duration::from_secs(3 * 60);
+/// So many requests to join may fail in a row before they must pause.
+const MOST_FAILED_JOINS: usize = 5;
+const JOINS_PAUSE: Duration = Duration::from_secs(10 * 60);
 const SHAKING_LIFETIME: Duration = Duration::from_secs(10);
 
 /// Other agents are used a lot more than a phone can list. Leave room for pi.
@@ -97,6 +102,8 @@ enum Input {
     Paired(u64, u32, std::result::Result<store::Client, String>),
     /// The app on this computer, once the server knows it.
     PairedHere(u32, std::result::Result<store::Client, String>),
+    /// The phone that a paired one let in to this host.
+    Joined(String, u32, std::result::Result<store::Client, String>),
     Power(Value),
 }
 
@@ -113,7 +120,15 @@ enum Phone {
         key: Option<String>,
         since: Instant,
     },
-    /// Waits for the owner's answer on the Mac.
+    /// Came without a code, and still has to show its number.
+    Joining {
+        channel: Channel,
+        key: String,
+        label: String,
+        join: Join,
+        since: Instant,
+    },
+    /// Waits for the owner's answer, on the Mac or on a paired phone.
     Confirming {
         channel: Channel,
         key: String,
@@ -166,6 +181,17 @@ struct Pairing {
     secret: [u8; 32],
     since: Instant,
     peer: Option<u32>,
+}
+
+/// A phone that came without a code and waits for a yes on a paired one.
+struct JoinRequest {
+    id: String,
+    peer: u32,
+    label: String,
+    code: String,
+    since: Instant,
+    /// The phone that said yes, and its request, while the server is asked.
+    allowed: Option<(String, Value)>,
 }
 
 /// Answers to requests that changed something, so a repeat changes nothing.
@@ -303,6 +329,9 @@ struct Hub {
     asked: HashMap<String, Request>,
     pairing: Option<Pairing>,
     pairing_ended: Option<Instant>,
+    join: Option<JoinRequest>,
+    /// When the last requests to join failed, without a yes since.
+    failed_joins: VecDeque<Instant>,
     /// Lets the app on this computer in without a code. Only macOS has one.
     here: Option<Offer>,
     catalog: Catalog,
@@ -409,6 +438,8 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
         asked: HashMap::new(),
         pairing: None,
         pairing_ended: None,
+        join: None,
+        failed_joins: VecDeque::new(),
         here: cfg!(target_os = "macos")
             .then(Offer::new)
             .and_then(Result::ok),
@@ -709,6 +740,7 @@ impl Hub {
             Input::PairingReady(local, result) => self.pairing_ready(local, result),
             Input::Paired(local, peer, result) => self.paired(local, peer, result),
             Input::PairedHere(peer, result) => self.paired_here(peer, result),
+            Input::Joined(host, peer, result) => self.join_registered(&host, peer, result),
         }
     }
 
@@ -838,6 +870,7 @@ impl Hub {
     fn drop_phone(&mut self, peer: u32) {
         self.phones.remove(&peer);
         let _ = self.relay.send(Said::Drop { peer });
+        self.join_left(peer);
         self.count_phones();
     }
 
@@ -1467,6 +1500,7 @@ impl Hub {
             (Some("joined"), Some(peer)) => self.joined(peer, value),
             (Some("left"), Some(peer)) => {
                 self.phones.remove(&peer);
+                self.join_left(peer);
                 if let Some(pairing) = self
                     .pairing
                     .as_mut()
@@ -1490,15 +1524,20 @@ impl Hub {
             Some("pairing") => {
                 let secret = match (&self.pairing, &self.here) {
                     (Some(pairing), _) if pairing.since.elapsed() < PAIRING_LIFETIME => {
-                        &pairing.secret
+                        Some(&pairing.secret)
                     }
                     (None, Some(offer))
                         if self.host.as_ref().is_some_and(|h| !h.refuses_this_computer) =>
                     {
-                        &offer.secret
+                        Some(&offer.secret)
                     }
-                    _ => return self.drop_phone(peer),
+                    _ => None,
                 };
+                // Without a code, only a paired phone can let another one in.
+                let paired = self.host.as_ref().is_some_and(|h| !h.clients.is_empty());
+                if secret.is_none() && !paired {
+                    return self.drop_phone(peer);
+                }
                 Handshake::pairing(&private, secret).map(|handshake| (handshake, None))
             }
             // The relay names the key; this Mac's own list admits it.
@@ -1579,6 +1618,11 @@ impl Hub {
                 }
                 Err(_) => self.drop_phone(peer),
             },
+            Some(Phone::Joining { channel, .. }) => match channel.open(frame) {
+                Ok(None) => {}
+                Ok(Some(message)) => self.ask_to_join(peer, &message),
+                Err(_) => self.drop_phone(peer),
+            },
             // Nothing to say before the owner agreed.
             Some(Phone::Confirming { .. }) => self.drop_phone(peer),
             None => {}
@@ -1590,6 +1634,7 @@ impl Hub {
             return;
         };
         let (code, phone_key) = (handshake.code(), handshake.phone_key());
+        let (joins, hash) = (handshake.joins(), handshake.hash());
         let Ok(channel) = handshake.into_channel() else {
             return self.drop_phone(peer);
         };
@@ -1622,6 +1667,16 @@ impl Hub {
             .as_str()
             .map(clean_label)
             .filter(|label| !label.is_empty());
+        if joins {
+            let committed = said["commit"].as_str().and_then(crate::cipher::parse_key);
+            let (Some(key), Some(label), Some(committed), Ok(own)) =
+                (phone_key, label, committed, here::random())
+            else {
+                return self.drop_phone(peer);
+            };
+            let join = Join::new(hash, committed, own);
+            return self.begin_join(peer, channel, key, label, join);
+        }
         if !said["proof"].is_null() {
             let admits = self
                 .host
@@ -1666,6 +1721,231 @@ impl Hub {
             },
         );
         self.tell(local, json!({"type":"confirm","label":label,"code":code}));
+    }
+
+    // --- Phones that join without a code ---
+
+    /// Whether a phone may ask now. One at a time, so that the digits on the
+    /// paired phone are those of the phone in the owner's hand.
+    fn may_join(&self) -> bool {
+        let recent = self
+            .failed_joins
+            .iter()
+            .filter(|failed| failed.elapsed() < JOINS_PAUSE)
+            .count();
+        self.join.is_none()
+            && recent < MOST_FAILED_JOINS
+            && self.host.as_ref().is_some_and(|h| !h.clients.is_empty())
+            && !self
+                .phones
+                .values()
+                .any(|phone| matches!(phone, Phone::Joining { .. }))
+    }
+
+    fn begin_join(
+        &mut self,
+        peer: u32,
+        mut channel: Channel,
+        key: String,
+        label: String,
+        join: Join,
+    ) {
+        let free = self.may_join();
+        let message = if free {
+            json!({"type":"join","number":join.own()})
+        } else {
+            json!({"type":"refused","reason":"busy"})
+        };
+        let Ok(frames) = channel.seal(message.to_string().as_bytes()) else {
+            return self.drop_phone(peer);
+        };
+        for frame in frames {
+            let _ = self.relay.send(Said::Frame { peer, frame });
+        }
+        if !free {
+            return self.drop_phone(peer);
+        }
+        self.phones.insert(
+            peer,
+            Phone::Joining {
+                channel,
+                key,
+                label,
+                join,
+                since: Instant::now(),
+            },
+        );
+    }
+
+    /// The phone showed its number: both sides now know the digits.
+    fn ask_to_join(&mut self, peer: u32, message: &[u8]) {
+        let Some(Phone::Joining {
+            channel,
+            key,
+            label,
+            join,
+            ..
+        }) = self.phones.remove(&peer)
+        else {
+            return;
+        };
+        let code = serde_json::from_slice::<Value>(message)
+            .ok()
+            .and_then(|said| crate::cipher::parse_key(said["number"].as_str()?))
+            .and_then(|number| join.code(&number));
+        let Some(code) = code else {
+            self.join_failed();
+            return self.drop_phone(peer);
+        };
+        self.join = Some(JoinRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            peer,
+            label: label.clone(),
+            code: code.clone(),
+            since: Instant::now(),
+            allowed: None,
+        });
+        self.phones.insert(
+            peer,
+            Phone::Confirming {
+                channel,
+                key,
+                label,
+                code,
+            },
+        );
+        self.tell_phones(&self.join_event());
+    }
+
+    fn join_event(&self) -> Value {
+        let join = self
+            .join
+            .as_ref()
+            .filter(|join| join.allowed.is_none())
+            .map(|join| json!({"id":join.id,"label":join.label,"code":join.code}));
+        json!({"event":{"type":"join","join":join}})
+    }
+
+    fn join_failed(&mut self) {
+        self.failed_joins.push_back(Instant::now());
+        while self.failed_joins.len() > MOST_FAILED_JOINS {
+            self.failed_joins.pop_front();
+        }
+    }
+
+    /// The request is over, whatever became of it.
+    fn end_join(&mut self, accepted: bool) {
+        let Some(join) = self.join.take() else { return };
+        if accepted {
+            self.failed_joins.clear();
+        } else {
+            self.join_failed();
+        }
+        self.answer_pairing(join.peer, accepted);
+        self.tell_phones(&self.join_event());
+    }
+
+    /// The phone went away. If someone just let it in, `join_registered`
+    /// answers them and gives its place back.
+    fn join_left(&mut self, peer: u32) {
+        if self
+            .join
+            .as_ref()
+            .is_some_and(|join| join.peer == peer && join.allowed.is_none())
+        {
+            self.end_join(false);
+        }
+    }
+
+    /// `None` when the answer follows once the server knows the phone.
+    fn answer_join(&mut self, phone: &str, id: &Value, params: &Value) -> Option<Answer> {
+        let over = || Some(Err(("not_found", "this request is over".into())));
+        let Some(join) = self
+            .join
+            .as_mut()
+            .filter(|join| join.allowed.is_none() && params["join"] == join.id.as_str())
+        else {
+            return over();
+        };
+        match params["decision"].as_str() {
+            Some("deny") => {
+                self.end_join(false);
+                return Some(Ok(json!({})));
+            }
+            // As for approvals, the phone checked who holds it. And the yes is
+            // about the digits that it showed.
+            Some("allow") if params["verified"] == true && params["code"] == join.code.as_str() => {
+            }
+            _ => return Some(Err(("invalid", "unknown answer".into()))),
+        }
+        let peer = join.peer;
+        let (Some(Phone::Confirming { key, label, .. }), Some(host)) =
+            (self.phones.get(&peer), &self.host)
+        else {
+            return over();
+        };
+        join.allowed = Some((phone.to_owned(), id.clone()));
+        let (account, tenant) = (self.account.clone(), host.tenant.clone());
+        let host = host.id.clone().unwrap_or_default();
+        let (key, label, inputs) = (key.clone(), label.clone(), self.inputs.clone());
+        tokio::spawn(async move {
+            let result = register(&account, &tenant, &host, label, key, false).await;
+            let _ = inputs.send(Input::Joined(host, peer, result));
+        });
+        // The other phones need not ask any more.
+        self.tell_phones(&self.join_event());
+        None
+    }
+
+    fn join_registered(
+        &mut self,
+        host_id: &str,
+        peer: u32,
+        result: std::result::Result<store::Client, String>,
+    ) {
+        let Some((phone, id)) = self
+            .join
+            .as_ref()
+            .filter(|join| join.peer == peer)
+            .and_then(|join| join.allowed.clone())
+        else {
+            return;
+        };
+        let waits = matches!(self.phones.get(&peer), Some(Phone::Confirming { .. }));
+        // The one who said yes may have been removed while the server was asked.
+        let host = self.host.as_mut().filter(|host| {
+            host.id.as_deref() == Some(host_id) && waits && host.client(&phone).is_some()
+        });
+        let (accepted, answer) = match (result, host) {
+            (Ok(client), Some(host)) => {
+                let key = client.public_key.clone();
+                host.clients.retain(|held| held.public_key != key);
+                host.clients.push(client);
+                self.workspace.forget(&key);
+                self.forget_phone(&key);
+                self.save();
+                self.update_wanted();
+                (true, Ok(json!({})))
+            }
+            (Ok(client), None) => {
+                // It has a place at the server that nobody here stands for.
+                if let Some(host) = self.host.clone().filter(|host| {
+                    host.id.as_deref() == Some(host_id)
+                        && host.clients.iter().all(|held| held.id != client.id)
+                }) {
+                    let account = self.account.clone();
+                    tokio::spawn(async move {
+                        let id = host.id.unwrap_or_default();
+                        let _ = account.unpair(&host.tenant, &id, &client.id).await;
+                    });
+                }
+                let message = "the new phone disconnected".to_owned();
+                (false, Err(("not_found", message)))
+            }
+            (Err(message), _) => (false, Err(("failed", message))),
+        };
+        self.end_join(accepted);
+        self.answer(&phone, &id, answer);
     }
 
     fn send(&mut self, peer: u32, message: &Value) {
@@ -1743,6 +2023,7 @@ impl Hub {
                 | "session.archive"
                 | "session.delete"
                 | "approval.answer"
+                | "join.answer"
         ) || (method == "session.app" && request["params"]["action"] == "call")
         {
             let replies = self.replies.entry(phone.to_owned()).or_default();
@@ -1847,6 +2128,9 @@ impl Hub {
                 let label = self.host.as_ref().map(|host| host.label.clone());
                 let instance = self.instance.clone();
                 let garden = self.workspace.garden.clone();
+                if self.join.is_some() {
+                    self.send(peer, &self.join_event());
+                }
                 // The next sweep looks at the battery and tells it.
                 (self.power, self.power_read) = (None, None);
                 self.beside(phone, id, move || {
@@ -1871,7 +2155,7 @@ impl Hub {
                         "protocol":1,"instance":instance,"label":label,"aiReview":true,
                         "version":env!("CARGO_PKG_VERSION"),"folders":folders,
                         "model_selection":true,"mode_selection":true,
-                        "session_archive":true,
+                        "session_archive":true,"join":true,
                         "workspace_vm":garden.is_some_and(|garden|garden.available())
                     }))
                 })
@@ -1943,6 +2227,7 @@ impl Hub {
                 self.put_away(phone, id, method, &session, params)
             }
             "approval.answer" => Some(self.decide(phone, &session, params)),
+            "join.answer" => self.answer_join(phone, id, params),
             "session.app" => {
                 let (live, item) = match self.live(&session) {
                     Ok(live) => (live, params["item"].as_str().unwrap_or_default()),
@@ -3617,12 +3902,20 @@ impl Hub {
             .phones
             .iter()
             .filter(|(_, phone)| {
-                matches!(phone, Phone::Shaking { since, .. } if since.elapsed() > SHAKING_LIFETIME)
+                matches!(phone, Phone::Shaking { since, .. } | Phone::Joining { since, .. }
+                    if since.elapsed() > SHAKING_LIFETIME)
             })
             .map(|(peer, _)| *peer)
             .collect();
         for peer in stalled {
             self.drop_phone(peer);
+        }
+        if self
+            .join
+            .as_ref()
+            .is_some_and(|join| join.allowed.is_none() && join.since.elapsed() > JOIN_LIFETIME)
+        {
+            self.end_join(false);
         }
         self.resume_later();
         let mut expired = Vec::new();
@@ -4123,6 +4416,8 @@ mod tests {
                 asked: HashMap::new(),
                 pairing: None,
                 pairing_ended: None,
+                join: None,
+                failed_joins: VecDeque::new(),
                 here: Offer::new().ok(),
                 catalog: Catalog {
                     bots: directory.path().join("bots"),
@@ -4159,6 +4454,18 @@ mod tests {
             let length = state.write_message(&[], &mut buffer).unwrap();
             self.hub.frame(peer, &buffer[..length]);
             matches!(self.hub.phones.get(&peer), Some(Phone::Ready { .. }))
+        }
+
+        /// The next frame for one phone, unless it was dropped.
+        fn frame_for(&mut self, wanted: u32) -> Option<Vec<u8>> {
+            while let Ok(said) = self.said.try_recv() {
+                if let Said::Frame { peer, frame } = said
+                    && peer == wanted
+                {
+                    return Some(frame);
+                }
+            }
+            None
         }
 
         /// A session that a terminal has open and that waits for permission.
@@ -5880,6 +6187,156 @@ else:
         world.hub.paired_here(14, Ok(client("rhp_d", &refused.key)));
         assert!(!world.join(15, &refused));
         assert!(!come_from_here(&mut world, 16, &held, &phone()));
+    }
+
+    /// A phone without a code, up to where it has shown `number`. Returns the
+    /// digits that it shows, if it was let as far.
+    fn ask_without_code(
+        world: &mut World,
+        peer: u32,
+        app: &TestPhone,
+        number: [u8; 32],
+    ) -> Option<(Channel, String)> {
+        use crate::cipher::{hex, parse_key, tests};
+        world
+            .hub
+            .relay_text(&json!({"type":"joined","peer":peer,"role":"pairing"}));
+        let mut state = tests::phone(&app.keys.private, None, Some(&[0; 32]));
+        let mut buffer = vec![0; 1024];
+        let length = state.write_message(br#"{"join":1}"#, &mut buffer).unwrap();
+        world.hub.frame(peer, &buffer[..length]);
+        let reply = world.frame_for(peer)?;
+        state.read_message(&reply, &mut vec![0; 1024]).unwrap();
+        let said = json!({"label":"Pixel","commit":tests::commitment(&[9; 32])}).to_string();
+        let length = state.write_message(said.as_bytes(), &mut buffer).unwrap();
+        world.hub.frame(peer, &buffer[..length]);
+        let hash = state.get_handshake_hash().to_vec();
+        let mut channel = tests::channel(state);
+        let said = channel.open(&world.frame_for(peer)?).unwrap().unwrap();
+        let said: Value = serde_json::from_slice(&said).unwrap();
+        let own = parse_key(said["number"].as_str()?).unwrap();
+        for frame in channel
+            .seal(json!({"number":hex(&number)}).to_string().as_bytes())
+            .unwrap()
+        {
+            world.hub.frame(peer, &frame);
+        }
+        let committed = parse_key(&tests::commitment(&number)).unwrap();
+        let code = Join::new(hash, committed, own).code(&number).unwrap();
+        matches!(world.hub.phones.get(&peer), Some(Phone::Confirming { .. }))
+            .then_some((channel, code))
+    }
+
+    fn says_yes(world: &World, code: &str) -> Value {
+        let join = world.hub.join.as_ref().unwrap();
+        json!({"join":join.id,"decision":"allow","code":code,"verified":true})
+    }
+
+    #[tokio::test]
+    async fn a_paired_phone_lets_another_one_in_without_a_code() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        let app = phone();
+        let (mut channel, code) = ask_without_code(&mut world, 2, &app, [9; 32]).unwrap();
+        let event = world.hub.join_event();
+        assert_eq!(event["event"]["join"]["label"], "Pixel");
+        assert_eq!(event["event"]["join"]["code"], code.as_str());
+
+        // Not without who holds the phone, and not for other digits.
+        let yes = says_yes(&world, &code);
+        for (name, value) in [
+            ("verified", json!(false)),
+            ("code", json!("000000x")),
+            ("join", json!("other")),
+            ("decision", json!("maybe")),
+        ] {
+            let mut wrong = yes.clone();
+            wrong[name] = value;
+            let answer = world.hub.answer_join(&owner.key, &json!("w"), &wrong);
+            assert!(matches!(answer, Some(Err(_))), "{name}");
+        }
+        assert!(world.hub.host.as_ref().unwrap().client(&app.key).is_none());
+
+        let ask = json!({"id":"y","method":"join.answer","params":yes});
+        world.hub.request(1, &owner.key, &ask);
+        // Nobody else can answer it now.
+        assert!(world.hub.join_event()["event"]["join"].is_null());
+        while world.said.try_recv().is_ok() {}
+        let client = store::Client {
+            id: "rhp_new".into(),
+            label: "Pixel".into(),
+            public_key: app.key.clone(),
+            this_computer: false,
+        };
+        world.hub.join_registered("rh", 2, Ok(client));
+        let said = channel.open(&world.frame_for(2).unwrap()).unwrap().unwrap();
+        let said: Value = serde_json::from_slice(&said).unwrap();
+        assert_eq!(said, json!({"type":"paired","label":"Mac"}));
+        assert_eq!(world.answers(&owner, "y").unwrap()["result"], json!({}));
+        assert!(world.join(3, &app) && world.join(4, &owner));
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_nobody_lets_in_gets_no_place() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        let client = |app: &TestPhone| store::Client {
+            id: "rhp_new".into(),
+            label: "Pixel".into(),
+            public_key: app.key.clone(),
+            this_computer: false,
+        };
+        // A number that it had not committed to.
+        assert!(ask_without_code(&mut world, 2, &phone(), [8; 32]).is_none());
+        assert!(world.hub.join.is_none());
+
+        // One at a time.
+        let app = phone();
+        let (_, code) = ask_without_code(&mut world, 3, &app, [9; 32]).unwrap();
+        assert!(ask_without_code(&mut world, 4, &phone(), [9; 32]).is_none());
+        assert_eq!(world.hub.join.as_ref().unwrap().peer, 3);
+
+        // It leaves while the server is asked.
+        let yes = says_yes(&world, &code);
+        assert!(
+            world
+                .hub
+                .answer_join(&owner.key, &json!("y"), &yes)
+                .is_none()
+        );
+        world.hub.relay_text(&json!({"type":"left","peer":3}));
+        world.hub.join_registered("rh", 3, Ok(client(&app)));
+        assert!(world.hub.join.is_none() && !world.join(5, &app));
+
+        // The one who said yes was removed while the server is asked.
+        let (_, code) = ask_without_code(&mut world, 6, &app, [9; 32]).unwrap();
+        let yes = says_yes(&world, &code);
+        world.hub.answer_join(&owner.key, &json!("y"), &yes);
+        let held = std::mem::take(&mut world.hub.host.as_mut().unwrap().clients);
+        world.hub.join_registered("rh", 6, Ok(client(&app)));
+        assert!(!world.join(7, &app));
+        world.hub.host.as_mut().unwrap().clients = held;
+
+        // Nobody answers, then a no. That was the fifth in a row.
+        ask_without_code(&mut world, 8, &app, [9; 32]).unwrap();
+        world.hub.join.as_mut().unwrap().since = Instant::now() - JOIN_LIFETIME * 2;
+        world.hub.sweep();
+        assert!(world.hub.join.is_none());
+        ask_without_code(&mut world, 9, &app, [9; 32]).unwrap();
+        let no = json!({"join":world.hub.join.as_ref().unwrap().id,"decision":"deny"});
+        let answer = world.hub.answer_join(&owner.key, &json!("n"), &no);
+        assert!(matches!(answer, Some(Ok(_))));
+        assert!(ask_without_code(&mut world, 10, &app, [9; 32]).is_none());
+        for failed in &mut world.hub.failed_joins {
+            *failed = Instant::now() - JOINS_PAUSE * 2;
+        }
+        assert!(ask_without_code(&mut world, 11, &app, [9; 32]).is_some());
+
+        // With no paired phone there is nobody to ask.
+        let mut empty = World::new(&[]);
+        assert!(ask_without_code(&mut empty, 1, &app, [9; 32]).is_none());
     }
 
     #[test]

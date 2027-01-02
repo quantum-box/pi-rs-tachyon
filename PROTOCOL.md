@@ -152,6 +152,36 @@ tachyon-ai://pi-remote?v=1&host=<host id>&key=<Mac public key>&secret=<base64url
 5. The phone stores the Mac's id, key and label with its private key, and
    connects again as a `client`.
 
+## Joining without a QR code
+
+A phone of the same owner can also be let in by one that is already paired, so
+a new phone needs neither the QR code nor the computer.
+
+1. The new phone gets a `pairing` ticket for a `host` that the server lists for
+   this person, and opens the socket. Its first handshake message carries
+   `{"join":1}`, and its `psk` is 32 zero bytes. The Mac's handshake message
+   carries `{"join":1}` too. If it is empty, this Mac's pi-remote is too old.
+2. The phone's last handshake message carries `{"label","commit"}`. `commit` is
+   the hex of `SHA256("pi-remote-join-v1" || P)` for 32 new random bytes `P`.
+3. The Mac sends `{"type":"join","number":"<hex of 32 random bytes M>"}`, or
+   `{"type":"refused","reason":"busy"}` if another phone is asking or too many
+   requests failed. Only then the phone sends `{"number":"<hex of P>"}`.
+4. The new phone and every paired phone show the same 6 digits: the first 4
+   bytes of `SHA256("pi-remote-join-v1" || h || P || M)`, as above, where `h` is
+   the handshake hash. For `h`, `P` and `M` of 32 bytes `01`, `02` and `03` each,
+   they are `895252`.
+5. Paired phones get the event `{"type":"join","join":{"id","label","code"}}`,
+   also after `hello`. `"join":null` says that the request is over. The owner
+   compares the digits and answers with `join.answer`.
+6. The Mac registers the phone and answers it as after a QR code. A request
+   waits for 3 minutes.
+
+No secret vouches for the phone here, so the digits carry all of the trust.
+Someone between the two devices, such as the relay, has to fix both handshakes
+and a commitment before it sees the number of the other side. It then gets one
+guess in a million for each request that the owner would have to accept. The
+phone must not show its number before it has the Mac's.
+
 ## Messages
 
 The phone sends `{"id":"<uuid>","method":"...","params":{...}}`. The Mac answers
@@ -173,7 +203,7 @@ person to check.
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name"}],"model_selection":true,"mode_selection":true,"session_archive":true,"workspace_vm":bool}` |
+| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name"}],"model_selection":true,"mode_selection":true,"session_archive":true,"join":true,"workspace_vm":bool}` |
 | `sessions.list` | `{"archived"?:bool}` | `{"sessions":[Session]}`, newest first, at most 100; only archived ones with `archived: true`, only the others without |
 | `session.open` | `{"session","epoch"?,"after"?}` | see below |
 | `session.close` | `{"session"}` | `{}` |
@@ -189,6 +219,7 @@ person to check.
 | `session.archive` | `{"session","archived":bool}` | `{}`; `busy` while a turn runs |
 | `session.delete` | `{"session"}` | `{}`; `busy` while a turn runs or a terminal has it open |
 | `approval.answer` | `{"session","approval","decision":"allow_once"\|"allow_session"\|"deny","verified":bool}` | `{}`; `not_found` when it was already answered |
+| `join.answer` | `{"join","decision":"allow"\|"deny","code","verified":bool}` | `{}` once the new phone is registered; `not_found` when the request is over, `failed` when the server refuses it. `allow` needs the digits that were shown and `verified: true`. Only with `"join":true` in `hello` |
 | `session.diff` | `{"session"}` | `{"diff":"<unified diff>","truncated":bool}` of the working folder |
 | `session.app` | `{"session","item","action":"open"}`, or `"call","tool_name","arguments"?,"confirmed"?`, or `"read","uri"` | see MCP Apps |
 | `workspace.models` | `{}` | `{"signed_in":bool,"models":[{"provider","id","name"}]}` from Garden |
