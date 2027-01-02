@@ -37,7 +37,7 @@ fn look(folder: &Path, home: Option<&Path>) -> Place {
     let (made, origin) = made_by_an_agent(folder);
     // Agents remove their worktrees. Claude Code keeps them inside the repository.
     let start = match origin {
-        Some(origin) if !folder.join(".git").exists() => origin,
+        Some(origin) if !folder.is_dir() => origin,
         _ => folder,
     };
     if !start.is_dir() {
@@ -335,6 +335,21 @@ mod tests {
         ] {
             assert_eq!(place(folder), worktree(None), "{folder}");
         }
+        // A submodule of a worktree is a repository of its own, also in its folders.
+        let other = "[remote \"origin\"]\nurl = https://github.com/acme/lib\n";
+        write(
+            home.join("app/.git/worktrees/fix/modules/lib/config"),
+            other,
+        );
+        write(
+            home.join("app/.claude/worktrees/left/lib/.git"),
+            "gitdir: ../../../../.git/worktrees/fix/modules/lib\n",
+        );
+        std::fs::create_dir_all(home.join("app/.claude/worktrees/left/lib/src")).unwrap();
+        assert_eq!(
+            place("app/.claude/worktrees/left/lib/src"),
+            worktree(Some("acme/lib"))
+        );
         // A submodule is no worktree.
         write(home.join("app/.git/modules/lib/config"), config);
         write(home.join("app/lib/.git"), "gitdir: ../.git/modules/lib\n");
