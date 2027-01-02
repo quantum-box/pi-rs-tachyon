@@ -2056,6 +2056,7 @@ impl Hub {
                 | "rules.remove"
                 | "join.answer"
                 | "folders.add"
+                | "folders.browse"
         ) || (method == "session.app" && request["params"]["action"] == "call")
         {
             let replies = self.replies.entry(phone.to_owned()).or_default();
@@ -2173,7 +2174,7 @@ impl Hub {
                         "folders":folder_entries(&added, &catalog),
                         "model_selection":true,"mode_selection":true,
                         "session_archive":true,"join":true,"allow_always":true,
-                        "folder_add":true,
+                        "folder_add":true,"folder_browse":true,
                         "workspace_vm":garden.is_some_and(|garden|garden.available())
                     }))
                 })
@@ -2215,6 +2216,7 @@ impl Hub {
             "session.abort" => Some(self.abort(&session)),
             "models.list" => self.models(phone, id, &session),
             "folders.add" => Some(self.add_folder(params)),
+            "folders.browse" => Some(self.browse_folder(params)),
             "models.forFolder" => {
                 let folder = match self.known_folder(params) {
                     Ok(folder) => folder,
@@ -2552,6 +2554,64 @@ impl Hub {
             .map_err(|error| ("failed", error.to_string()))?;
         let catalog = self.catalog.clone();
         Ok(json!({"folders": folder_entries(self.folders.list(), &catalog)}))
+    }
+
+    /// Lists the folders below one folder of this Mac, starting at the home folder.
+    fn browse_folder(&self, params: &Value) -> Answer {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| std::fs::canonicalize(&home).unwrap_or(home));
+        let raw = params["path"].as_str().unwrap_or_default();
+        let path = if raw.is_empty() {
+            home.clone()
+                .ok_or_else(|| ("not_found", "no home folder".to_string()))?
+        } else {
+            let path = PathBuf::from(raw);
+            if !path.is_absolute() {
+                return Err(("invalid", "the folder must be an absolute path".into()));
+            }
+            path
+        };
+        let folder = std::fs::canonicalize(&path)
+            .map_err(|_| ("not_found", "this folder is not available".into()))?;
+        if !folder.is_dir() {
+            return Err(("invalid", "this is not a folder".into()));
+        }
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&folder)
+            .map_err(|_| ("not_found", "this folder is not available".into()))?
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    return None;
+                }
+                let path = entry.path();
+                path.is_dir().then_some(path)
+            })
+            .collect();
+        entries.sort_by_key(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        });
+        let truncated = entries.len() > 300;
+        entries.truncate(300);
+        let folders: Vec<Value> = entries
+            .iter()
+            .map(|path| {
+                let mut row = json!({"path":path,"name":session::folder_name(path)});
+                if repository::has_git(path) {
+                    row["new_worktree"] = json!(true);
+                }
+                row
+            })
+            .collect();
+        Ok(json!({
+            "path":folder,
+            "parent":folder.parent().map(Path::to_path_buf),
+            "home":home,
+            "folders":folders,
+            "truncated":truncated
+        }))
     }
 
     fn create(
@@ -7247,6 +7307,31 @@ done
             "not_found"
         );
 
+        let listing = world
+            .asks(
+                &owner,
+                "browse",
+                "folders.browse",
+                json!({"path": world._directory.path()}),
+            )
+            .await;
+        assert_eq!(
+            listing["result"]["path"],
+            json!(world._directory.path().canonicalize().unwrap())
+        );
+        assert!(
+            listing["result"]["folders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["name"] == "work")
+        );
+        assert_eq!(listing["result"]["truncated"], false);
+        let relative = world
+            .asks(&owner, "rel", "folders.browse", json!({"path": "work"}))
+            .await;
+        assert_eq!(relative["error"]["code"], "invalid");
+
         let answer = world
             .asks(&owner, "add", "folders.add", json!({"folder":folder}))
             .await;
@@ -7268,6 +7353,7 @@ done
         };
         assert_eq!(offered["folders"][0]["path"], json!(folder));
         assert_eq!(offered["folder_add"], true);
+        assert_eq!(offered["folder_browse"], true);
 
         let root = world
             .asks(&owner, "root", "folders.add", json!({"folder":"/"}))

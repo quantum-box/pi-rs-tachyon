@@ -203,8 +203,9 @@ person to check.
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name","new_worktree"?}],"model_selection":true,"mode_selection":true,"session_archive":true,"join":true,"allow_always":true,"folder_add":true,"workspace_vm":bool}` |
+| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name","new_worktree"?}],"model_selection":true,"mode_selection":true,"session_archive":true,"join":true,"allow_always":true,"folder_add":true,"folder_browse":true,"workspace_vm":bool}` |
 | `folders.add` | `{"folder"}` | `{"folders":[...]}`; adds an absolute folder of this Mac to `hello`'s folders and keeps it after a restart. `not_found` when it does not exist, `invalid` for a relative path or the root folder. Only with `"folder_add":true` in `hello` |
+| `folders.browse` | `{"path"?}` | `{"path","parent","home","folders":[{"path","name","new_worktree"?}],"truncated":bool}`; lists the folders directly below `path`, or the home folder without one. Hidden folders are left out, at most 300 are returned, and `parent` is null at the root. `not_found` when it does not exist, `invalid` for a relative path. Only with `"folder_browse":true` in `hello` |
 | `sessions.list` | `{"archived"?:bool}` | `{"sessions":[Session]}`, newest first, at most 100; only archived ones with `archived: true`, only the others without |
 | `session.open` | `{"session","epoch"?,"after"?}` | see below |
 | `session.close` | `{"session"}` | `{}` |
