@@ -1375,7 +1375,10 @@ impl Hub {
         let waits = matches!(self.phones.get(&peer), Some(Phone::Confirming { .. }));
         let mut gone = Vec::new();
         let accepted = match (result, &mut self.host) {
-            (Ok(client), Some(host)) if waits => {
+            // The owner may have removed this app while the server was asked.
+            (Ok(client), Some(host))
+                if waits && host.id.is_some() && !host.refuses_this_computer =>
+            {
                 // One app per computer: whoever lost its key gets a new place.
                 gone.extend(host.clients.iter().filter(|c| c.this_computer).cloned());
                 host.clients.retain(|held| !held.this_computer);
@@ -5863,11 +5866,15 @@ else:
         world.hub.end_pairing(false);
         world.hub.update_wanted();
 
+        let (held, refused) = (read(), phone());
+        assert!(come_from_here(&mut world, 14, &held, &refused));
         let held = read();
         world.hub.host.as_mut().unwrap().refuses_this_computer = true;
         world.hub.update_wanted();
         assert!(!path.exists());
-        assert!(!come_from_here(&mut world, 14, &held, &phone()));
+        world.hub.paired_here(14, Ok(client("rhp_d", &refused.key)));
+        assert!(!world.join(15, &refused));
+        assert!(!come_from_here(&mut world, 16, &held, &phone()));
     }
 
     #[test]
