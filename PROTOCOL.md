@@ -98,8 +98,9 @@ asks for the list, and one with it for that session. The Mac answers each with
   diffs are never sent.
 - `{"status":"missing"}` for a session it cannot read.
 
-The server keeps an answer encrypted until the Bot has read it, for 30 seconds
-at most. What the Bot then says stays in its chat.
+The server keeps an answer encrypted and deletes it once the Bot has read it. A
+question expires after 30 seconds; one left behind by a turn that broke off is
+deleted with the next question of anyone. What the Bot says stays in its chat.
 
 ## Socket
 
