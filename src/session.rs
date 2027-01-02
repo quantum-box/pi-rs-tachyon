@@ -16,6 +16,7 @@ use crate::bot::Bot;
 use crate::gate::Gate;
 use crate::models::Choice;
 use crate::repository;
+use crate::rules::Command;
 use crate::transcript::{Call, PATCH, Transcript, describe};
 
 /// Who advances the session. Never two at once.
@@ -37,6 +38,8 @@ pub(crate) struct Asked {
     pub file_change: bool,
     /// Its agent can allow this very command for the whole session.
     pub repeats: bool,
+    /// What the person may allow for good.
+    pub lasting: Option<Command>,
     pub since: Instant,
 }
 
@@ -228,12 +231,13 @@ impl Live {
     /// Record a permission dialog. Returns the answer when none is needed.
     /// `confirms` is whether the person chose to confirm in this session.
     pub fn ask(&mut self, dialog: Value, message: &str, confirms: bool) -> Option<bool> {
-        self.permission(dialog, message, confirms, true)
+        self.permission(dialog, message, confirms, true, true)
     }
 
     /// A review fallback can only be approved once, even after switching modes.
-    pub fn ask_once(&mut self, dialog: Value, message: &str) -> Option<bool> {
-        self.permission(dialog, message, true, false)
+    /// `lasts` is whether an answer can also cover later sessions.
+    pub fn ask_once(&mut self, dialog: Value, message: &str, lasts: bool) -> Option<bool> {
+        self.permission(dialog, message, true, false, lasts)
     }
 
     fn permission(
@@ -242,6 +246,7 @@ impl Live {
         message: &str,
         confirms: bool,
         session_grant: bool,
+        lasts: bool,
     ) -> Option<bool> {
         let Ok(request) = serde_json::from_str::<Value>(message) else {
             return Some(false);
@@ -255,6 +260,9 @@ impl Live {
         let complete = !(args.as_object().is_some_and(|fields| fields.len() == 1)
             && args["truncated"].is_string());
         let repeats = session_grant && complete && request["repeats"] == true;
+        let lasting = (lasts && complete)
+            .then(|| Command::of(&self.folder, message))
+            .flatten();
         let reason = request["reason"]
             .as_str()
             .map(|reason| reason.chars().take(2000).collect::<String>());
@@ -268,7 +276,8 @@ impl Live {
         let shown = json!({
             "id":id,"tool":tool,"title":title,"detail":detail,"diff":diff,
             "folder":self.folder,"complete":complete,
-            "can_allow_session":complete && (file_change || repeats),"reason":reason,
+            "can_allow_session":complete && (file_change || repeats),
+            "can_allow_always":lasting.is_some(),"reason":reason,
             "expires_at":chrono::Utc::now().timestamp_millis()
                 + i64::try_from(approval::TIMEOUT.as_millis()).unwrap_or(0)
         });
@@ -282,6 +291,7 @@ impl Live {
                 complete,
                 file_change,
                 repeats,
+                lasting,
                 since: Instant::now(),
             },
         );
@@ -837,7 +847,7 @@ mod tests {
             if grant {
                 live.ask(json!("d"), &about(repeats), true);
             } else {
-                live.ask_once(json!("d"), &about(repeats));
+                live.ask_once(json!("d"), &about(repeats), true);
             }
             let asked = &live.asked[0];
             assert_eq!(asked.shown["can_allow_session"], repeats && grant);

@@ -28,6 +28,8 @@ pub(crate) fn runs_unasked(
 pub(crate) enum Decision {
     AllowOnce,
     AllowSession,
+    /// Also in later sessions.
+    AllowAlways,
     Deny,
 }
 
@@ -43,6 +45,8 @@ pub(crate) struct Asked {
     pub file_change: bool,
     /// The agent itself allows the very same command again, and no other.
     pub repeats: bool,
+    /// A plain command, which can be allowed for good.
+    pub lasts: bool,
 }
 
 /// Whether the answer may run the tool.
@@ -50,6 +54,7 @@ pub(crate) fn may_run(asked: Asked, decision: Decision, verified: bool) -> bool 
     let within_scope = match decision {
         Decision::AllowOnce => true,
         Decision::AllowSession => asked.file_change || asked.repeats,
+        Decision::AllowAlways => asked.lasts,
         Decision::Deny => false,
     };
     asked.registered && asked.open && asked.complete && verified && within_scope
@@ -61,7 +66,7 @@ mod tests {
 
     #[test]
     fn every_answer_matches_the_rule_table() {
-        for bits in 0..64u8 {
+        for bits in 0..128u8 {
             let bit = |n: u8| bits & (1 << n) != 0;
             let asked = Asked {
                 registered: bit(0),
@@ -69,20 +74,27 @@ mod tests {
                 complete: bit(2),
                 file_change: bit(3),
                 repeats: bit(5),
+                lasts: bit(6),
             };
             let verified = bit(4);
-            for decision in [Decision::AllowOnce, Decision::AllowSession, Decision::Deny] {
+            for decision in [
+                Decision::AllowOnce,
+                Decision::AllowSession,
+                Decision::AllowAlways,
+                Decision::Deny,
+            ] {
                 // Any single stopping rule wins over an allowing one.
                 let stopped = !asked.registered
                     || !asked.open
                     || !asked.complete
                     || !verified
                     || decision == Decision::Deny
+                    || (decision == Decision::AllowAlways && !asked.lasts)
                     || (decision == Decision::AllowSession && !asked.file_change && !asked.repeats);
                 assert_eq!(
                     may_run(asked, decision, verified),
                     !stopped,
-                    "{bits:06b} {decision:?}"
+                    "{bits:07b} {decision:?}"
                 );
             }
         }

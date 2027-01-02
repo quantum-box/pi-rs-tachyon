@@ -113,7 +113,7 @@ app-server sign-in [for commercial or hosted services](https://learn.chatgpt.com
   to request approval then.
 - A question shows Codex's reason. "Allow for this session" on a command covers
   exactly that command in that folder, until Codex ends, which it does after
-  some idle time. The phone cannot add a permanent rule.
+  some idle time. **Always allow** below does not depend on that process.
 - **Commands that you always allowed in Codex** (`~/.codex/rules`) run outside
   the sandbox without asking on the phone too. Codex offers no way to turn
   these rules off for one conversation. Remove the ones that are too broad.
@@ -217,6 +217,12 @@ also before the first message of a new conversation:
 - **Full auto (全自動)** skips both reviews. Only choose it for trusted work.
 
 Read-only tools (`read`, `read_text`, `grep`, `find`, `ls`) run directly.
+**Always allow (常に許可)** on a command covers exactly that command, in exactly
+that folder, in every conversation and mode from then on. Changes to files are
+never covered. What the command runs can change: `make test` runs whatever the
+folder says then. The app lists these commands and removes them. They are in
+`~/.pi-rs/remote/allowed.json` on this Mac.
+
 The phone verifies its owner before entering a Mac or selecting AI review
 or full auto. Explicit Confirm settings survive the update. Older versions
 had no saved setting for automatic execution, so those sessions start in AI
