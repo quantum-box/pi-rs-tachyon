@@ -11,6 +11,7 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 pub(crate) const CHATGPT: &str = "openai-chatgpt";
+const BEDROCK: &str = "amazon-bedrock";
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 static PROBES: Semaphore = Semaphore::const_new(4);
 // Every fixture represents a different Mac, but the process-wide limit
@@ -108,25 +109,62 @@ pub(crate) async fn signed_in(pi: &Path, home: &Path) -> bool {
 
 async fn login_status(pi: &Path, home: &Path) -> Option<bool> {
     let _permit = PROBES.try_acquire().ok()?;
-    let mut cmd = command(pi, home);
-    cmd.args([
-        "--offline",
-        "--provider",
-        CHATGPT,
-        "auth",
-        "check",
-        "--json",
-    ]);
-    let (code, bytes) = timeout(Duration::from_secs(15), read_output(&mut cmd))
+    let (code, status) = timeout(Duration::from_secs(15), auth_check(pi, home, CHATGPT))
         .await
         .ok()??;
-    let status = serde_json::from_slice::<Value>(&bytes).ok()?;
     Some(
         code == 0
             && status["provider"] == CHATGPT
             && status["status"] == "ready"
             && status["authType"] == "oauth",
     )
+}
+
+/// What pi says about one provider's sign-in. It never prints the secret.
+async fn auth_check(pi: &Path, folder: &Path, provider: &str) -> Option<(i32, Value)> {
+    let mut cmd = command(pi, folder);
+    cmd.args([
+        "--offline",
+        "--provider",
+        provider,
+        "auth",
+        "check",
+        "--json",
+    ]);
+    let (code, bytes) = read_output(&mut cmd).await?;
+    Some((code, serde_json::from_slice(&bytes).ok()?))
+}
+
+/// pi leaves out a provider whose key is missing, except Amazon Bedrock: its
+/// whole built-in list appears on a computer that never connected to AWS.
+/// Providers that need no key, such as Ollama, are also "not ready" to pi, so
+/// only Bedrock is asked about. Its models stay when pi gives no clear answer
+/// or the conversation uses one of them.
+pub(crate) async fn connected(
+    pi: &Path,
+    folder: &Path,
+    general: Option<Value>,
+    current: Option<&str>,
+) -> Option<Value> {
+    let mut general = general?;
+    let rows = general["models"].as_array_mut()?;
+    if current == Some(BEDROCK) || !rows.iter().any(|row| row["provider"] == BEDROCK) {
+        return Some(general);
+    }
+    let status = timeout(Duration::from_secs(5), async {
+        let _permit = PROBES.acquire().await.ok()?;
+        auth_check(pi, folder, BEDROCK).await
+    })
+    .await
+    .ok()
+    .flatten();
+    // An answer about another provider says nothing about this one.
+    if status.is_some_and(|(_, status)| {
+        status["provider"] == BEDROCK && status["reason"] == "credentials_not_configured"
+    }) {
+        rows.retain(|row| row["provider"] != BEDROCK);
+    }
+    Some(general)
 }
 
 /// A new conversation has no session worker yet. Listing must not create one.
@@ -330,5 +368,52 @@ mod tests {
                 {"provider":"openai","id":"abc","name":"Display"}
             ]}))
         );
+    }
+
+    #[tokio::test]
+    async fn bedrock_is_offered_only_where_it_is_connected() {
+        let _fixture = PROBE_FIXTURE.lock().await;
+        let folder = tempfile::tempdir().unwrap();
+        let pi = script(
+            folder.path(),
+            r#"
+            case "$*" in
+                *"--offline --provider amazon-bedrock auth check --json") touch asked; cat status; exit 1;;
+                *) touch unexpected; exit 2;;
+            esac
+        "#,
+        );
+        let all = json!({"models":[
+            {"provider":BEDROCK,"id":"a"},
+            {"provider":"ollama","id":"local"},
+            {"provider":BEDROCK,"id":"b"}
+        ],"current":{"provider":"ollama","id":"local"}});
+        let offered = async |status: Value, current| {
+            std::fs::write(folder.path().join("status"), status.to_string()).unwrap();
+            connected(&pi, folder.path(), Some(all.clone()), current).await
+        };
+        let missing = json!({
+            "status":"not_ready","provider":BEDROCK,"reason":"credentials_not_configured"
+        });
+        // Ollama needs no key, so pi is not asked about it.
+        assert_eq!(
+            offered(missing.clone(), Some("ollama")).await,
+            Some(json!({
+                "models":[{"provider":"ollama","id":"local"}],"current":all["current"]
+            }))
+        );
+        for unclear in [
+            json!({"status":"ready","provider":BEDROCK,"authType":"api_key"}),
+            json!({"status":"invalid","provider":BEDROCK,"reason":"invalid_state"}),
+            json!({"status":"not_ready","provider":"other","reason":"credentials_not_configured"}),
+            json!("no answer"),
+        ] {
+            assert_eq!(offered(unclear, None).await, Some(all.clone()));
+        }
+        std::fs::remove_file(folder.path().join("asked")).unwrap();
+        assert_eq!(offered(missing, Some(BEDROCK)).await, Some(all.clone()));
+        assert!(!folder.path().join("asked").exists());
+        assert!(!folder.path().join("unexpected").exists());
+        assert_eq!(connected(&pi, folder.path(), None, None).await, None);
     }
 }
