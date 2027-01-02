@@ -664,6 +664,9 @@ impl Hub {
                 if let Some(pairing) = &mut self.pairing {
                     pairing.peer = None;
                 }
+                // The new phone is gone too. One that was just let in is
+                // settled by `join_registered`.
+                self.join = self.join.take().filter(|join| join.allowed.is_some());
                 self.count_phones();
             }
             Input::Listed(registration, keys) => {
@@ -6333,6 +6336,11 @@ else:
             *failed = Instant::now() - JOINS_PAUSE * 2;
         }
         assert!(ask_without_code(&mut world, 11, &app, [9; 32]).is_some());
+
+        // Without the relay, the phone is gone and may ask anew.
+        world.hub.handle(Input::RelayDown(None, None));
+        assert!(world.hub.join.is_none());
+        assert!(ask_without_code(&mut world, 12, &app, [9; 32]).is_some());
 
         // With no paired phone there is nobody to ask.
         let mut empty = World::new(&[]);
