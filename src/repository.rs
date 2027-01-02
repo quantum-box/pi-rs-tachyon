@@ -8,12 +8,19 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const KEEP: Duration = Duration::from_secs(60);
-type Found = HashMap<PathBuf, (Instant, Option<String>)>;
+type Found = HashMap<PathBuf, (Instant, Place)>;
 static FOUND: LazyLock<Mutex<Found>> = LazyLock::new(Mutex::default);
 
-/// `owner/name` on GitHub, `host/path` elsewhere. Empty without a repository
-/// that has a remote, and `None` when the folder is gone.
-pub(crate) fn of(folder: &Path) -> Option<String> {
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Place {
+    /// `owner/name` on GitHub, `host/path` elsewhere. Empty without a repository
+    /// that has a remote, and `None` when it cannot be told, as the folder is gone.
+    pub name: Option<String>,
+    /// A working copy beside the repository's own, which agents name at random.
+    pub worktree: bool,
+}
+
+pub(crate) fn of(folder: &Path) -> Place {
     let mut found = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
     found.retain(|_, (at, _)| at.elapsed() < KEEP);
     found
@@ -26,39 +33,71 @@ pub(crate) fn of(folder: &Path) -> Option<String> {
         .clone()
 }
 
-fn look(folder: &Path, home: Option<&Path>) -> Option<String> {
-    if !folder.is_dir() {
-        return None;
+fn look(folder: &Path, home: Option<&Path>) -> Place {
+    let (made, origin) = made_by_an_agent(folder);
+    // Agents remove their worktrees. Claude Code keeps them inside the repository.
+    let start = match origin {
+        Some(origin) if !folder.is_dir() => origin,
+        _ => folder,
+    };
+    if !start.is_dir() {
+        return Place {
+            name: None,
+            worktree: made,
+        };
     }
-    let remote = folder
+    let git = start
         .ancestors()
         // Settings kept in a repository of the home folder say nothing about the projects in it.
-        .take_while(|parent| *parent == folder || Some(*parent) != home)
-        .find(|parent| parent.join(".git").exists())
-        .and_then(|root| {
-            settings(
-                &directory(&root.join(".git"))?.join("config"),
-                home,
-                &mut 10,
-            )
-        })
+        .take_while(|parent| *parent == start || Some(*parent) != home)
+        .map(|parent| parent.join(".git"))
+        .find(|git| git.exists());
+    // Codex can leave the files of a worktree without what ties them to Git.
+    if git.is_none() && made {
+        return Place {
+            name: None,
+            worktree: true,
+        };
+    }
+    let shared = git.as_deref().and_then(directory);
+    let remote = shared
+        .as_ref()
+        .and_then(|(git, _)| settings(&git.join("config"), home, &mut 10))
         .and_then(|config| remote(&config))
         .and_then(|url| name(&url));
-    Some(remote.unwrap_or_default())
+    Place {
+        name: Some(remote.unwrap_or_default()),
+        worktree: made || shared.is_some_and(|(_, worktree)| worktree),
+    }
 }
 
-/// The shared Git directory, also of a worktree, where `.git` is a file.
-fn directory(git: &Path) -> Option<PathBuf> {
+/// Whether the path is one that Claude Code or Codex gives to a worktree, and
+/// the repository it was made from where the path says so.
+fn made_by_an_agent(folder: &Path) -> (bool, Option<&Path>) {
+    for parent in folder.ancestors().skip(1) {
+        if parent.ends_with(".claude/worktrees") {
+            return (true, parent.parent().and_then(Path::parent));
+        }
+        if parent.ends_with(".codex/worktrees") {
+            return (true, None);
+        }
+    }
+    (false, None)
+}
+
+/// The shared Git directory, and whether `.git` is that of a worktree, where it is a file.
+fn directory(git: &Path) -> Option<(PathBuf, bool)> {
     if git.is_dir() {
-        return Some(git.to_owned());
+        return Some((git.to_owned(), false));
     }
     let pointer = text(git)?;
     let own = git
         .parent()?
         .join(pointer.trim().strip_prefix("gitdir:")?.trim());
     Some(match text(&own.join("commondir")) {
-        Some(common) => own.join(common.trim()),
-        None => own,
+        Some(common) => (own.join(common.trim()), true),
+        // A submodule.
+        None => (own, false),
     })
 }
 
@@ -238,7 +277,8 @@ mod tests {
     fn clones_worktrees_and_folders_inside_share_a_repository() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
-        let look = |folder: &Path| look(folder, Some(home));
+        let place = |folder: &str| look(&home.join(folder), Some(home));
+        let look = |folder: &Path| look(folder, Some(home)).name;
         let write = |path: PathBuf, text: &str| {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
@@ -272,5 +312,53 @@ mod tests {
             assert_eq!(look(&home.join(folder)).as_deref(), Some(""), "{folder}");
         }
         assert_eq!(look(&home.join("gone")), None);
+
+        let worktree = |name: Option<&str>| Place {
+            name: name.map(str::to_owned),
+            worktree: true,
+        };
+        assert!(!place("app").worktree);
+        assert_eq!(place("fix-1"), worktree(Some("acme/app")));
+        // Gone, or without what ties it to Git.
+        std::fs::create_dir_all(home.join("app/.claude/worktrees/left")).unwrap();
+        std::fs::create_dir_all(home.join(".codex/worktrees/1a2b/app")).unwrap();
+        for folder in [
+            "app/.claude/worktrees/calm-1a2b3c",
+            "app/.claude/worktrees/left/src",
+        ] {
+            assert_eq!(place(folder), worktree(Some("acme/app")), "{folder}");
+        }
+        for folder in [
+            ".codex/worktrees/1a2b/app",
+            ".codex/worktrees/3c4d/app",
+            "gone/.claude/worktrees/calm-1a2b3c",
+        ] {
+            assert_eq!(place(folder), worktree(None), "{folder}");
+        }
+        // A submodule of a worktree is a repository of its own, also in its folders.
+        let other = "[remote \"origin\"]\nurl = https://github.com/acme/lib\n";
+        write(
+            home.join("app/.git/worktrees/fix/modules/lib/config"),
+            other,
+        );
+        write(
+            home.join("app/.claude/worktrees/left/lib/.git"),
+            "gitdir: ../../../../.git/worktrees/fix/modules/lib\n",
+        );
+        std::fs::create_dir_all(home.join("app/.claude/worktrees/left/lib/src")).unwrap();
+        assert_eq!(
+            place("app/.claude/worktrees/left/lib/src"),
+            worktree(Some("acme/lib"))
+        );
+        // A submodule is no worktree.
+        write(home.join("app/.git/modules/lib/config"), config);
+        write(home.join("app/lib/.git"), "gitdir: ../.git/modules/lib\n");
+        assert_eq!(
+            place("app/lib"),
+            Place {
+                name: Some("acme/app".into()),
+                worktree: false
+            }
+        );
     }
 }
