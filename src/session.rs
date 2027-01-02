@@ -63,6 +63,10 @@ pub(crate) struct Live {
     pub agent: Option<Stored>,
     /// That agent has it open at the computer.
     pub elsewhere: bool,
+    /// When that one accepted a message of a phone that it still works on.
+    pub handed: Option<Instant>,
+    /// The phone was told what it means that the message runs there.
+    pub explained: bool,
 }
 
 impl Live {
@@ -97,6 +101,8 @@ impl Live {
             length: 0,
             agent: None,
             elsewhere: false,
+            handed: None,
+            explained: false,
         }
     }
 

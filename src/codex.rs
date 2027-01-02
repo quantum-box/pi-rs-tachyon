@@ -232,6 +232,105 @@ pub(crate) async fn begin(
     ready(process, folder, None, model.map(|model| model.id.as_str())).await
 }
 
+/// Give a message to the Codex at the computer that has the conversation open.
+/// It runs there, with the settings and the approvals of that Codex. What
+/// nobody accepts within `patience` is taken back: it must not run at some
+/// later time. Codex looks every ten seconds.
+pub(crate) async fn hand_over(
+    program: &Path,
+    folder: &Path,
+    id: &str,
+    text: &str,
+    patience: Duration,
+) -> std::result::Result<(), String> {
+    let mut process = launch(program, folder).map_err(|error| error.to_string())?;
+    let accepted = queue(&mut process, id, text, patience).await;
+    process.end().await;
+    accepted
+}
+
+async fn queue(
+    process: &mut Process,
+    id: &str,
+    text: &str,
+    patience: Duration,
+) -> std::result::Result<(), String> {
+    let greeting = process.call(
+        "initialize",
+        json!({
+            "clientInfo":{
+                "name":"pi_remote","title":"pi-remote","version":env!("CARGO_PKG_VERSION")
+            },
+            "capabilities":{"experimentalApi":true}
+        }),
+    );
+    tokio::time::timeout(patience, greeting)
+        .await
+        .unwrap_or_else(|_| Err("Codex did not answer".into()))?;
+    process.tell(json!({"method":"initialized"}));
+    let added = process.call(
+        "thread/queue/add",
+        json!({
+            "threadId":id,
+            "clientUserMessageId":Uuid::new_v4().to_string(),
+            "input":[{"type":"text","text":text}]
+        }),
+    );
+    let added = tokio::time::timeout(patience, added)
+        .await
+        .unwrap_or_else(|_| Err(UNCERTAIN.into()))?;
+    let queued = added["queuedSubmission"]["id"].as_str().ok_or(UNCERTAIN)?;
+    accepted(process, id, queued, patience).await
+}
+
+const UNCERTAIN: &str =
+    "送れたか確認できませんでした。コンピュータの Codex の画面を確認してください。";
+
+/// Wait until a queued message has left the queue.
+async fn accepted(
+    process: &mut Process,
+    id: &str,
+    queued: &str,
+    patience: Duration,
+) -> std::result::Result<(), String> {
+    let _ = tokio::time::timeout(patience, async {
+        while waits(process, id, queued).await.unwrap_or(true) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await;
+    // Only this answer is certain: what is no longer there was accepted.
+    let removed = process.call(
+        "thread/queue/delete",
+        json!({"threadId":id,"queuedSubmissionId":queued}),
+    );
+    match tokio::time::timeout(patience, removed).await {
+        Ok(Ok(answer)) if answer["deleted"] == false => Ok(()),
+        Ok(Ok(_)) => Err(
+            "コンピュータで開いている Codex が受け取らなかったので、送信を取り消しました。コンピュータの画面を確認してから、もう一度送ってください。"
+                .into(),
+        ),
+        _ => Err(UNCERTAIN.into()),
+    }
+}
+
+async fn waits(process: &mut Process, id: &str, queued: &str) -> std::result::Result<bool, String> {
+    let mut cursor = Value::Null;
+    loop {
+        let page = process
+            .call("thread/queue/list", json!({"threadId":id,"cursor":cursor}))
+            .await?;
+        let listed = page["data"].as_array().into_iter().flatten();
+        if listed.into_iter().any(|waiting| waiting["id"] == queued) {
+            return Ok(true);
+        }
+        cursor = page["nextCursor"].clone();
+        if cursor.is_null() {
+            return Ok(false);
+        }
+    }
+}
+
 /// Start the process that advances a stored conversation for the phone.
 pub(crate) fn resume(
     program: &Path,
@@ -1582,6 +1681,54 @@ mod tests {
         );
         assert_eq!(types(&out.hub), ["response", "agent_start", "user"]);
         worker
+    }
+
+    /// Uses the owner's Codex plan for two very short turns. `CODEX_AT_COMPUTER`
+    /// names the Codex that has the conversation open, if it is another one.
+    #[tokio::test]
+    #[ignore = "needs a signed-in Codex"]
+    async fn real_codex_takes_a_message_for_a_conversation_it_has_open() {
+        let folder = tempfile::tempdir().unwrap();
+        let installed = crate::agent::Programs::installed();
+        let program = installed.path(crate::agent::Agent::Codex).unwrap();
+        let at_computer = std::env::var_os("CODEX_AT_COMPUTER").map(PathBuf::from);
+        let at_computer = at_computer.as_deref().unwrap_or(program);
+        let mut open = launch(at_computer, folder.path()).unwrap();
+        open.greet().await.unwrap();
+        let started = open.call("thread/start", json!({"cwd":folder.path()}));
+        let started = started.await.unwrap();
+        let id = started["thread"]["id"].as_str().unwrap().to_owned();
+        let asked = "Reply with the single word ok. Use no tools.";
+        open.call(
+            "turn/start",
+            json!({"threadId":id,"input":[{"type":"text","text":asked}]}),
+        )
+        .await
+        .unwrap();
+        ended(&mut open).await;
+        let since = std::time::Instant::now();
+        hand_over(program, folder.path(), &id, asked, Duration::from_secs(25))
+            .await
+            .unwrap();
+        eprintln!("accepted after {:?}", since.elapsed());
+        ended(&mut open).await;
+        // Nobody has it open any more.
+        open.end().await;
+        let refused = hand_over(program, folder.path(), &id, asked, Duration::from_secs(1));
+        refused.await.unwrap_err();
+        let (file, last) = (started["thread"]["path"].as_str().unwrap(), "task_complete");
+        let stored = std::fs::read_to_string(file).unwrap();
+        assert_eq!(stored.matches(&format!("\"type\":\"{last}\"")).count(), 2);
+        delete(program, &id).unwrap();
+    }
+
+    async fn ended(process: &mut Process) {
+        let end = async {
+            while process.hear().await.expect("Codex stopped")["method"] != "turn/completed" {}
+        };
+        tokio::time::timeout(Duration::from_secs(90), end)
+            .await
+            .expect("the turn did not end");
     }
 
     #[test]
