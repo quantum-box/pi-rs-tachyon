@@ -35,6 +35,8 @@ pub(crate) struct Asked {
     pub complete: bool,
     /// Changes a file inside the session's folder and nothing else.
     pub file_change: bool,
+    /// Its agent can allow this very command for the whole session.
+    pub repeats: bool,
     pub since: Instant,
 }
 
@@ -249,6 +251,10 @@ impl Live {
         }
         let complete = !(args.as_object().is_some_and(|fields| fields.len() == 1)
             && args["truncated"].is_string());
+        let repeats = session_grant && complete && request["repeats"] == true;
+        let reason = request["reason"]
+            .as_str()
+            .map(|reason| reason.chars().take(2000).collect::<String>());
         let folder = self.folder.clone();
         let Call {
             title,
@@ -259,7 +265,7 @@ impl Live {
         let shown = json!({
             "id":id,"tool":tool,"title":title,"detail":detail,"diff":diff,
             "folder":self.folder,"complete":complete,
-            "can_allow_session":complete && file_change,
+            "can_allow_session":complete && (file_change || repeats),"reason":reason,
             "expires_at":chrono::Utc::now().timestamp_millis()
                 + i64::try_from(approval::TIMEOUT.as_millis()).unwrap_or(0)
         });
@@ -272,6 +278,7 @@ impl Live {
                 shown,
                 complete,
                 file_change,
+                repeats,
                 since: Instant::now(),
             },
         );
@@ -797,6 +804,30 @@ mod tests {
         assert!(!asked.complete);
         assert_eq!(asked.shown["complete"], false);
         assert_eq!(asked.shown["can_allow_session"], false);
+    }
+
+    #[test]
+    fn a_command_can_be_allowed_again_only_if_its_agent_offers_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let about = |repeats: bool| {
+            json!({"toolName":"bash","args":{"command":"make"},
+                "repeats":repeats,"reason":"か".repeat(3000)})
+            .to_string()
+        };
+        for (repeats, grant) in [(true, true), (true, false), (false, true)] {
+            let mut live = live(folder.path());
+            if grant {
+                live.ask(json!("d"), &about(repeats), true);
+            } else {
+                live.ask_once(json!("d"), &about(repeats));
+            }
+            let asked = &live.asked[0];
+            assert_eq!(asked.shown["can_allow_session"], repeats && grant);
+            assert_eq!(asked.repeats, repeats && grant);
+            assert!(!asked.file_change);
+            let reason = asked.shown["reason"].as_str().unwrap();
+            assert_eq!(reason.chars().count(), 2000);
+        }
     }
 
     #[test]

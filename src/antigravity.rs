@@ -31,7 +31,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::agent::{Peek, finished, notice, planned, question, record, response, short};
+use crate::agent::{Agent, Peek, finished, notice, planned, question, record, response, short};
 use crate::claude::Step;
 use crate::models::Choice;
 use crate::rpc::{Process, refusal};
@@ -42,7 +42,6 @@ use crate::transcript::{DENIED, first_line};
 pub(crate) const PROVIDER: &str = "antigravity";
 /// A busy computer can need a long time to start it.
 const STARTING: Duration = Duration::from_secs(120);
-const LOGIN: &str = "Sign in to Antigravity on the computer: agy login";
 /// Tells the hook where this process listens. Without it, in a terminal, the
 /// hook decides nothing.
 const GATE: &str = "PI_REMOTE_GATE";
@@ -623,7 +622,8 @@ impl Worker {
                 let id = call["id"].as_str().unwrap_or_default().to_owned();
                 let own = format!("antigravity:hook:{number}");
                 let (name, args) = tool(call, &self.thread.folder);
-                out.hub.push(question(&own, &json!(id), &name, args));
+                out.hub
+                    .push(question(&own, &json!(id), &name, args, Default::default()));
                 self.dialogs.insert(own, Waiting::Hook(number, id));
             }
         }
@@ -674,8 +674,13 @@ impl Worker {
         }
         let own = format!("antigravity:{request}");
         let (name, args) = tool(call, &self.thread.folder);
-        out.hub
-            .push(question(&own, &call["toolCallId"], &name, args));
+        out.hub.push(question(
+            &own,
+            &call["toolCallId"],
+            &name,
+            args,
+            Default::default(),
+        ));
         self.dialogs.insert(own, waiting);
     }
 
@@ -820,7 +825,7 @@ impl Worker {
 /// Antigravity's words for a failure, and what helps.
 fn explained(error: &str) -> String {
     if error.contains("Authentication required") {
-        return format!("{error}\n{LOGIN}");
+        return Agent::Antigravity.login().into();
     }
     error.to_owned()
 }

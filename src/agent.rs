@@ -58,9 +58,15 @@ impl Agent {
 
     pub fn login(self) -> &'static str {
         match self {
-            Self::Claude => "コンピュータで Claude Code にログインしてください: claude auth login",
-            Self::Codex => "コンピュータで Codex にログインしてください: codex login",
-            Self::Antigravity => "コンピュータで Antigravity にログインしてください: agy login",
+            Self::Claude => {
+                "コンピュータの Claude Code にサインインできていません。コンピュータのターミナルで claude auth login を実行し、サインインしてから、もう一度送ってください。"
+            }
+            Self::Codex => {
+                "コンピュータの Codex にサインインできていません。コンピュータのターミナルで codex login を実行し、サインインしてから、もう一度送ってください。"
+            }
+            Self::Antigravity => {
+                "コンピュータの Antigravity にサインインできていません。コンピュータのターミナルで agy login を実行し、サインインしてから、もう一度送ってください。"
+            }
         }
     }
 
@@ -420,8 +426,23 @@ pub(crate) fn short(path: &str, folder: &Path) -> String {
         .to_owned()
 }
 
+/// What an agent adds to a question.
+#[derive(Default)]
+pub(crate) struct About {
+    /// Why it wants to do this, in its own words.
+    pub reason: Option<String>,
+    /// It can go on without a question for the very same command.
+    pub repeats: bool,
+}
+
 /// Ask the person whether a tool may run.
-pub(crate) fn question(id: &str, operation: &Value, name: &str, args: Value) -> Value {
+pub(crate) fn question(
+    id: &str,
+    operation: &Value,
+    name: &str,
+    args: Value,
+    about: About,
+) -> Value {
     let args = if args.to_string().len() > MAX_ARGUMENT_BYTES {
         json!({"truncated":"arguments are too large to display"})
     } else {
@@ -429,6 +450,9 @@ pub(crate) fn question(id: &str, operation: &Value, name: &str, args: Value) -> 
     };
     json!({
         "type":"extension_ui_request","id":id,"method":"confirm","title":DIALOG_TITLE,
-        "message":json!({"operationId":operation,"toolName":name,"args":args}).to_string()
+        "message":json!({
+            "operationId":operation,"toolName":name,"args":args,
+            "reason":about.reason,"repeats":about.repeats
+        }).to_string()
     })
 }

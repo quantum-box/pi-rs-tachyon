@@ -24,7 +24,9 @@ use tokio::process::Command;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
 
-use crate::agent::{Peek, finished, notice, planned, question, record, response, short};
+use crate::agent::{
+    About, Agent, Peek, finished, notice, planned, question, record, response, short,
+};
 use crate::claude::Step;
 use crate::models::Choice;
 use crate::rpc::{Process, refusal};
@@ -41,7 +43,6 @@ const STARTING: Duration = Duration::from_secs(120);
 /// How often a conversation may be the continuation of another.
 const MOST_BASES: usize = 20;
 const COMPACTED: &str = "Earlier messages were summarized to save context.";
-const LOGIN: &str = "Sign in to Codex on the computer: codex login";
 
 /// Where Codex keeps its files.
 pub(crate) fn root() -> PathBuf {
@@ -550,8 +551,11 @@ impl Worker {
                 let waiting = id.as_str().and_then(|id| self.dialogs.remove(id));
                 if let Some((request, form)) = waiting {
                     let yes = command["confirmed"] == true;
-                    out.codex
-                        .push(json!({"id":request,"result":decision(form, yes)}));
+                    let mut result = decision(form, yes);
+                    if yes && command["repeats"] == true && matches!(form, Form::Decision) {
+                        result["decision"] = json!("acceptForSession");
+                    }
+                    out.codex.push(json!({"id":request,"result":result}));
                 }
             }
             _ => {}
@@ -780,7 +784,18 @@ impl Worker {
         };
         let own = dialog(id);
         self.dialogs.insert(own.clone(), (id.clone(), form));
-        out.hub.push(question(&own, &params["itemId"], &name, args));
+        // Codex remembers exactly this command in this folder, and only while
+        // this process runs.
+        let about = About {
+            reason: params["reason"].as_str().map(str::to_owned),
+            repeats: method == "item/commandExecution/requestApproval"
+                && args
+                    .as_object()
+                    .is_some_and(|args| args.keys().all(|key| key == "command" || key == "cwd"))
+                && args["command"].is_string(),
+        };
+        out.hub
+            .push(question(&own, &params["itemId"], &name, args, about));
     }
 
     /// Everything that an approval of this command allows.
@@ -823,7 +838,7 @@ fn failure(error: &Value) -> String {
         .filter(|text| !text.trim().is_empty())
         .unwrap_or("Codex could not finish this run.");
     if error["codexErrorInfo"] == "unauthorized" {
-        return format!("{text}\n{LOGIN}");
+        return Agent::Codex.login().into();
     }
     text.to_owned()
 }
@@ -1892,6 +1907,28 @@ mod tests {
         let yes = json!({"type":"extension_ui_response","id":dialog,"confirmed":true});
         let out = ask(&mut worker, yes.clone());
         assert_eq!(out.codex[0], json!({"id":0,"result":{"decision":"accept"}}));
+        // Codex is told only what was chosen.
+        let asked = request(
+            5,
+            json!({"command":"make","reason":"May I build it?","kind":"command"}),
+        );
+        let out = hear(&mut worker, asked);
+        let about = shown(&out);
+        assert_eq!(about["reason"], "May I build it?");
+        assert_eq!(about["repeats"], true);
+        let out = ask(
+            &mut worker,
+            json!({"type":"extension_ui_response","id":out.hub[0]["id"],"confirmed":true,"repeats":true}),
+        );
+        assert_eq!(out.codex[0]["result"]["decision"], "acceptForSession");
+        for more in [
+            json!({"command":"make","kind":"writeStdin"}),
+            json!({"command":"make","additionalPermissions":{"network":true}}),
+            json!({"networkApprovalContext":{"host":"example.com","protocol":"https"}}),
+        ] {
+            let out = hear(&mut worker, request(6, more));
+            assert_eq!(shown(&out)["repeats"], false);
+        }
         // One answer for one question.
         assert!(ask(&mut worker, yes).codex.is_empty());
 

@@ -2758,11 +2758,13 @@ impl Hub {
         let live = self.sessions.get_mut(session).ok_or_else(gone)?;
         let asked = live.asked.get(approval).ok_or_else(gone)?;
         let open = asked.since.elapsed() < approval::TIMEOUT;
+        let confirms = live.gate(&self.directory).mode() == Mode::Confirm;
         let state = approval::Asked {
             registered,
             open,
             complete: asked.complete,
-            file_change: asked.file_change && live.gate(&self.directory).mode() == Mode::Confirm,
+            file_change: asked.file_change && confirms,
+            repeats: asked.repeats && confirms,
         };
         let allowed = approval::may_run(state, decision, params["verified"] == true);
         if !allowed && decision != Decision::Deny {
@@ -2775,12 +2777,13 @@ impl Hub {
                 gone()
             });
         }
-        if decision == Decision::AllowSession {
+        let repeats = decision == Decision::AllowSession && state.repeats;
+        if decision == Decision::AllowSession && state.file_change {
             live.allows_changes = true;
         }
         let word = if allowed { "allowed" } else { "denied" };
         if let Some(dialog) = live.close(approval, word, "phone") {
-            self.respond(session, &dialog, allowed);
+            self.answer_dialog(session, &dialog, allowed, repeats);
         }
         Ok(json!({}))
     }
@@ -2861,10 +2864,15 @@ impl Hub {
 
     /// Answer the worker's dialog. The worker accepts one answer per dialog.
     fn respond(&self, session: &str, dialog: &Value, allowed: bool) {
+        self.answer_dialog(session, dialog, allowed, false);
+    }
+
+    fn answer_dialog(&self, session: &str, dialog: &Value, allowed: bool, repeats: bool) {
         match self.sessions.get(session).map(|live| &live.driver) {
             Some(Driver::Child(sender)) => {
-                let _ = sender
-                    .send(json!({"type":"extension_ui_response","id":dialog,"confirmed":allowed}));
+                let _ = sender.send(json!({
+                    "type":"extension_ui_response","id":dialog,"confirmed":allowed,"repeats":repeats
+                }));
             }
             Some(Driver::Terminal(local)) => {
                 self.tell(
@@ -6549,8 +6557,14 @@ while read -r line; do
       answer '{"thread":{"id":"'$thread'","path":"'"$here"'/codex-home/rollout"},"model":"gpt","approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"'"$(cat "$here/sandbox" 2>/dev/null || echo readOnly)"'","networkAccess":false}}';;
     *'"method":"turn/start"'*)
       answer '{"turn":{"id":"t1"}}'
+      if [ -e "$here/runs" ]; then
+        echo '{"id":0,"method":"item/commandExecution/requestApproval","params":{"threadId":"'$thread'","itemId":"c","kind":"command","command":"make","cwd":"'"$PWD"'","reason":"May I build it?"}}'
+        continue
+      fi
       tell item/started '"item":{"type":"fileChange","id":"f","status":"inProgress","changes":[{"path":"'"$PWD"'/a.txt","kind":{"type":"add"},"diff":"x\n"}]}'
       echo '{"id":0,"method":"item/fileChange/requestApproval","params":{"threadId":"'$thread'","itemId":"f","grantRoot":null}}';;
+    *'"decision":"acceptForSession"'*)
+      tell turn/completed '"turn":{"id":"t1","status":"completed"}';;
     *'"decision":"accept"'*)
       tell item/completed '"item":{"type":"fileChange","id":"f","status":"completed","changes":[]}'
       tell item/completed '"item":{"type":"agentMessage","id":"m","text":"Done"}'
@@ -6658,6 +6672,45 @@ done
             start["params"]["config"]["mcp_servers"]["mail"]["default_tools_approval_mode"],
             "prompt"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_allows_the_same_command_of_codex_for_the_session() {
+        let owner = phone();
+        let (mut world, folder, _) = with_codex(&owner);
+        std::fs::write(world._directory.path().join("runs"), "").unwrap();
+        let answer = world
+            .asks(
+                &owner,
+                "1",
+                "session.createWithModel",
+                json!({"folder":folder,"provider":codex::PROVIDER,"id":"gpt",
+                    "aiReview":true,"mode":"confirm","text":"Build it"}),
+            )
+            .await;
+        let session = answer["result"]["session"].as_str().unwrap().to_owned();
+        world
+            .until("approval", |hub| !hub.sessions[&session].asked.is_empty())
+            .await;
+        let asked = world.hub.sessions[&session].asked[0].shown.clone();
+        assert_eq!(asked["reason"], "May I build it?");
+        assert_eq!(asked["can_allow_session"], true);
+        world
+            .asks(
+                &owner,
+                "2",
+                "approval.answer",
+                json!({"session":session,"approval":asked["id"],
+                    "decision":"allow_session","verified":true}),
+            )
+            .await;
+        world
+            .until("the end", |hub| !hub.sessions[&session].busy())
+            .await;
+        // Changes to files are another question.
+        assert!(!world.hub.sessions[&session].allows_changes);
+        let heard = std::fs::read_to_string(world._directory.path().join("codex-heard")).unwrap();
+        assert!(heard.contains(r#""decision":"acceptForSession""#));
     }
 
     #[tokio::test(flavor = "multi_thread")]
