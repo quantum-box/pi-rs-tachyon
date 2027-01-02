@@ -435,6 +435,15 @@ pub(crate) struct About {
     pub repeats: bool,
 }
 
+/// Arguments that a phone can show, or that there are too many.
+pub(crate) fn shown(args: Value) -> Value {
+    if args.to_string().len() > MAX_ARGUMENT_BYTES {
+        json!({"truncated":"arguments are too large to display"})
+    } else {
+        args
+    }
+}
+
 /// Ask the person whether a tool may run.
 pub(crate) fn question(
     id: &str,
@@ -443,11 +452,7 @@ pub(crate) fn question(
     args: Value,
     about: About,
 ) -> Value {
-    let args = if args.to_string().len() > MAX_ARGUMENT_BYTES {
-        json!({"truncated":"arguments are too large to display"})
-    } else {
-        args
-    };
+    let args = shown(args);
     json!({
         "type":"extension_ui_request","id":id,"method":"confirm","title":DIALOG_TITLE,
         "message":json!({

@@ -26,6 +26,8 @@ mod cli;
 #[cfg(unix)]
 mod codex;
 #[cfg(unix)]
+mod codex_hook;
+#[cfg(unix)]
 mod gate;
 #[cfg(unix)]
 mod hooks;

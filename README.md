@@ -110,8 +110,16 @@ app-server sign-in [for commercial or hosted services](https://learn.chatgpt.com
   in the ChatGPT app, while Codex is not working on it. That Codex takes the
   message from its queue, usually within ten seconds, and runs it **with the
   model and the permissions that are set there**. The modes of the phone do not
-  apply, and questions appear on the computer only. A message that is not taken
-  within 20 seconds is withdrawn. While Codex works, the phone reads along.
+  apply, and questions appear on the computer only, unless you turn on the
+  following. A message that is not taken within 20 seconds is withdrawn. While
+  Codex works, the phone reads along.
+- `pi-remote codex-approvals on` adds a `PermissionRequest` hook to
+  `~/.codex/hooks.json`. Codex runs it only after you trust it: start `codex`,
+  enter `/hooks`, and trust the one of pi-remote. Then the phone gets the
+  questions of a run that a phone started, and the computer does not show them.
+  After 30 minutes without an answer, or when `pi-remote` does not run, Codex
+  asks at the computer. Runs that you start there ask there as before. Nothing
+  is allowed unasked, whatever the phone's mode is. `off` removes the hook.
 - Codex's questions with choices, forms of MCP servers and interactive commands
   are not available from the phone.
 - The list shows the 50 newest conversations, without those that other
