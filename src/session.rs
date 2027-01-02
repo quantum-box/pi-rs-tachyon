@@ -67,6 +67,8 @@ pub(crate) struct Live {
     pub elsewhere: bool,
     /// When that one accepted a message of a phone that it still works on.
     pub handed: Option<Instant>,
+    /// The last message that went there.
+    pub sent: Option<crate::codex::Handed>,
     /// The phone was told what it means that the message runs there.
     pub explained: bool,
 }
@@ -104,6 +106,7 @@ impl Live {
             agent: None,
             elsewhere: false,
             handed: None,
+            sent: None,
             explained: false,
         }
     }

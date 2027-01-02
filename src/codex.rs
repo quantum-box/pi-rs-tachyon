@@ -236,24 +236,22 @@ pub(crate) async fn begin(
 /// Give a message to the Codex at the computer that has the conversation open.
 /// It runs there, with the settings and the approvals of that Codex. What
 /// nobody accepts within `patience` is taken back: it must not run at some
-/// later time. Codex looks every ten seconds. `file` is the conversation's.
+/// later time. Codex looks every ten seconds.
 pub(crate) async fn hand_over(
     program: &Path,
     folder: &Path,
     id: &str,
-    file: &Path,
+    sent: &Handed,
     text: &str,
     patience: Duration,
 ) -> std::result::Result<(), String> {
-    let length = file.metadata().map_or(0, |file| file.len());
-    let own = Uuid::new_v4().to_string();
     let mut process = launch(program, folder).map_err(|error| error.to_string())?;
-    let accepted = queue(&mut process, id, &own, text, patience).await;
+    let accepted = queue(&mut process, id, &sent.id, text, patience).await;
     process.end().await;
     accepted?;
     // The person can also remove it from the queue at the computer.
     for _ in 0..10 {
-        if says(file, length, &own).unwrap_or_default() {
+        if sent.turn().is_some() {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -261,14 +259,44 @@ pub(crate) async fn hand_over(
     Err(UNCERTAIN.into())
 }
 
-/// Whether what was added to a file after `length` holds this text.
-fn says(file: &Path, length: u64, text: &str) -> std::io::Result<bool> {
-    use std::io::{Read, Seek};
-    let mut file = std::fs::File::open(file)?;
-    file.seek(std::io::SeekFrom::Start(length))?;
-    let mut added = Vec::new();
-    file.read_to_end(&mut added)?;
-    Ok(String::from_utf8_lossy(&added).contains(text))
+/// A message for the Codex at the computer.
+#[derive(Clone)]
+pub(crate) struct Handed {
+    /// Codex stores it with the message.
+    id: String,
+    /// The conversation's file, and its length before.
+    file: PathBuf,
+    length: u64,
+}
+
+impl Handed {
+    pub fn new(file: &Path) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            file: file.into(),
+            length: file.metadata().map_or(0, |file| file.len()),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The run that the message started, once the file tells of it.
+    pub fn turn(&self) -> Option<String> {
+        use std::io::{Read, Seek};
+        let mut file = std::fs::File::open(&self.file).ok()?;
+        file.seek(std::io::SeekFrom::Start(self.length)).ok()?;
+        let mut added = Vec::new();
+        file.read_to_end(&mut added).ok()?;
+        String::from_utf8_lossy(&added)
+            .lines()
+            .filter(|line| line.contains(&self.id))
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|line| line["payload"]["item"]["client_id"] == self.id)
+            .and_then(|line| Some(line["payload"]["turn_id"].as_str()?.to_owned()))
+    }
 }
 
 async fn queue(
@@ -1746,18 +1774,21 @@ mod tests {
         let since = std::time::Instant::now();
         let file = Path::new(started["thread"]["path"].as_str().unwrap());
         let patience = Duration::from_secs(25);
-        hand_over(program, folder.path(), &id, file, asked, patience)
+        let sent = Handed::new(file);
+        hand_over(program, folder.path(), &id, &sent, asked, patience)
             .await
             .unwrap();
+        assert!(sent.turn().is_some());
         eprintln!("accepted after {:?}", since.elapsed());
         ended(&mut open).await;
         // Nobody has it open any more.
         open.end().await;
+        let sent = Handed::new(file);
         let refused = hand_over(
             program,
             folder.path(),
             &id,
-            file,
+            &sent,
             asked,
             Duration::from_secs(1),
         );

@@ -19,6 +19,7 @@ use crate::approval::{self, Decision};
 use crate::bot::{self, Bot};
 use crate::cipher::{Channel, Handshake};
 use crate::codex;
+use crate::codex_hook;
 use crate::gate::{Gate, Mode};
 use crate::jobs::{self, Jobs};
 use crate::mcp_app;
@@ -722,6 +723,7 @@ impl Hub {
                 }
                 self.tell(id, json!({"type":"ack"}));
             }
+            Some("codex_ask") => self.codex_asks(id, &value["asked"]),
             Some("open") => self.terminal_open(id, value),
             Some("event") => {
                 if let Some(session) = self.held_by(id) {
@@ -892,6 +894,29 @@ impl Hub {
         }
     }
 
+    /// A Codex that is open at the computer is about to ask there. The phone
+    /// answers instead while that Codex works on a message of the phone.
+    fn codex_asks(&mut self, local: u64, asked: &Value) {
+        let question = codex_hook::question(asked);
+        let live = asked["session_id"]
+            .as_str()
+            .and_then(|id| self.sessions.get_mut(id))
+            .filter(|live| {
+                live.agent.as_ref().map(Stored::agent) == Some(Agent::Codex)
+                    && matches!(live.driver, Driver::None)
+                    // Not a run that the person at the computer started since.
+                    && asked["turn_id"].is_string()
+                    && live.sent.as_ref().and_then(codex::Handed::turn).as_deref()
+                        == asked["turn_id"].as_str()
+            });
+        let (Some(live), Some(question)) = (live, question) else {
+            return self.tell(local, json!({"type":"pass"}));
+        };
+        // Whatever the phone's mode is: it does not apply to that Codex.
+        live.ask_once(json!({"hook":local}), &question);
+        self.tell(local, json!({"type":"asking"}));
+    }
+
     fn held_by(&self, local: u64) -> Option<String> {
         self.sessions
             .values()
@@ -985,6 +1010,10 @@ impl Hub {
         self.jobs.garden_closed(id, jobs::State::Interrupted);
         self.jobs.local_mac_closed(id, jobs::State::Interrupted);
         self.terminal_left(id);
+        // Codex stopped waiting for this answer.
+        for live in self.sessions.values_mut() {
+            live.close_dialog(&json!({"hook":id}), "expired", "system");
+        }
         self.locals.remove(&id);
         if self
             .pairing
@@ -2364,7 +2393,7 @@ impl Hub {
         session: &str,
         text: &str,
     ) -> Option<Option<Answer>> {
-        let live = self.sessions.get(session)?;
+        let live = self.sessions.get_mut(session)?;
         if live.agent.as_ref().map(Stored::agent) != Some(Agent::Codex)
             || !matches!(live.driver, Driver::None)
             || !self.catalog.roots.open().has(Agent::Codex, session)
@@ -2381,13 +2410,15 @@ impl Hub {
             Ok(program) => program.to_owned(),
             Err(error) => return Some(Some(Err(("failed", error.to_string())))),
         };
-        let (folder, file) = (live.folder.clone(), live.path.clone());
+        let folder = live.folder.clone();
+        let sent = codex::Handed::new(&live.path);
+        live.sent = Some(sent.clone());
         let text = text.to_owned();
         let (inputs, session) = (self.inputs.clone(), session.to_owned());
         let (phone, id) = (phone.to_owned(), id.clone());
         tokio::spawn(async move {
             let result =
-                codex::hand_over(&program, &folder, &session, &file, &text, ACCEPTING).await;
+                codex::hand_over(&program, &folder, &session, &sent, &text, ACCEPTING).await;
             let _ = inputs.send(Input::HandedOver {
                 session,
                 phone,
@@ -2405,6 +2436,7 @@ impl Hub {
         id: &Value,
         result: std::result::Result<(), String>,
     ) {
+        let asks_here = codex_hook::installed(&self.catalog.roots.codex);
         if result.is_ok()
             && let Ok(live) = self.live(session)
         {
@@ -2412,9 +2444,16 @@ impl Hub {
             live.used = Instant::now();
             live.notices.for_phone = true;
             if !std::mem::replace(&mut live.explained, true) {
+                let questions = if asks_here {
+                    "確認が必要なときは、ここに出ます。コンピュータの Codex で pi-remote のフックを信頼していないと、コンピュータの画面に出ます。"
+                } else {
+                    "確認が必要なときは、コンピュータの画面に出ます。ここで答えるには、コンピュータのターミナルで pi-remote codex-approvals on を実行してください。"
+                };
                 live.transcript.notice(
                     "info",
-                    "コンピュータで開いている Codex が受け取りました。モデルと許可は、そちらの設定で動きます。確認が必要なときは、コンピュータの画面に出ます。",
+                    &format!(
+                        "コンピュータで開いている Codex が受け取りました。モデルと許可は、そちらの設定で動きます。{questions}"
+                    ),
                 );
             }
         }
@@ -2868,6 +2907,9 @@ impl Hub {
     }
 
     fn answer_dialog(&self, session: &str, dialog: &Value, allowed: bool, repeats: bool) {
+        if let Some(local) = dialog["hook"].as_u64() {
+            return self.tell(local, json!({"type":"decided","allowed":allowed}));
+        }
         match self.sessions.get(session).map(|live| &live.driver) {
             Some(Driver::Child(sender)) => {
                 let _ = sender.send(json!({
@@ -3317,6 +3359,11 @@ impl Hub {
             }
         }
         for (session, dialog) in expired {
+            if let Some(local) = dialog["hook"].as_u64() {
+                // Codex asks at the computer then.
+                self.tell(local, json!({"type":"pass"}));
+                continue;
+            }
             self.respond(&session, &dialog, false);
         }
         self.notify();
@@ -3827,6 +3874,7 @@ mod tests {
             let mut live = Live {
                 elsewhere: false,
                 handed: None,
+                sent: None,
                 explained: false,
                 agent: None,
                 id: "s".into(),
@@ -6545,7 +6593,7 @@ while read -r line; do
     *'"method":"thread/queue/add"'*)
       own=$(printf '%s\n' "$line" | sed 's/.*"clientUserMessageId":"\([^"]*\)".*/\1/')
       if [ -e "$here/takes" ] && [ ! -e "$here/removes" ]; then
-        for file in "$here"/codex-home/sessions/*/*/*/*; do echo '{"client_id":"'$own'"}' >> "$file"; done
+        for file in "$here"/codex-home/sessions/*/*/*/*; do echo '{"payload":{"turn_id":"t1","item":{"client_id":"'$own'"}}}' >> "$file"; done
       fi
       answer '{"queuedSubmission":{"id":"q"}}';;
     *'"method":"thread/queue/list"'*)
@@ -6788,6 +6836,88 @@ done
         std::fs::write(&path, stored).unwrap();
         let refused = world.asks(&owner, "5", "session.prompt", prompt).await;
         assert_eq!(refused["error"]["code"], "busy", "{refused}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_answers_what_the_codex_at_the_computer_asks() {
+        let owner = phone();
+        let (mut world, _, id) = with_codex(&owner);
+        let path = world.hub.catalog.roots.locate(Agent::Codex, &id).unwrap();
+        let stored = Live::load_agent(Agent::Codex, &path).unwrap();
+        world.hub.sessions.insert(id.clone(), stored);
+        let asked = json!({"type":"codex_ask","asked":{"session_id":id,"turn_id":"t1","tool_name":"Bash",
+            "tool_input":{"command":"make","description":"May I?"}}});
+        let ask = |hub: &mut Hub| {
+            let (sender, mut hook) = mpsc::unbounded_channel();
+            hub.locals.insert(7, sender);
+            hub.local(7, &asked);
+            let first = hook.try_recv().unwrap();
+            (first["type"].as_str().unwrap().to_owned(), hook)
+        };
+        fn live<'a>(hub: &'a mut Hub, id: &str) -> &'a mut Live {
+            hub.sessions.get_mut(id).unwrap()
+        }
+        // The person at the computer started this run.
+        assert_eq!(ask(&mut world.hub).0, "pass");
+        // A process of this hub asks by itself.
+        let sent = codex::Handed::new(&path);
+        live(&mut world.hub, &id).sent = Some(sent.clone());
+        let run = |turn: &str| {
+            use std::io::Write;
+            let line = json!({"payload":{"turn_id":turn,"item":{"client_id":sent.id()}}});
+            let mut file = std::fs::File::options().append(true).open(&path).unwrap();
+            writeln!(file, "{line}").unwrap();
+        };
+        assert_eq!(ask(&mut world.hub).0, "pass");
+        run("t1");
+        let mut later = asked.clone();
+        later["asked"]["turn_id"] = json!("t2");
+        let (sender, mut hook) = mpsc::unbounded_channel();
+        world.hub.locals.insert(8, sender);
+        world.hub.local(8, &later);
+        assert_eq!(hook.try_recv().unwrap()["type"], "pass");
+        let (child, _commands) = mpsc::unbounded_channel();
+        live(&mut world.hub, &id).driver = Driver::Child(child);
+        assert_eq!(ask(&mut world.hub).0, "pass");
+        live(&mut world.hub, &id).driver = Driver::None;
+
+        // No mode of the phone allows it unasked. Codex may also give up.
+        for mode in [Mode::Auto, Mode::Ai, Mode::Confirm] {
+            let gate = world.hub.sessions[&id].gate(&world.hub.directory);
+            gate.set_mode(mode).unwrap();
+            assert_eq!(ask(&mut world.hub).0, "asking");
+            let shown = live(&mut world.hub, &id).asked[0].shown.clone();
+            assert_eq!(
+                (
+                    &shown["detail"],
+                    &shown["reason"],
+                    &shown["can_allow_session"]
+                ),
+                (&json!("make"), &json!("May I?"), &json!(false))
+            );
+            world.hub.local_closed(7);
+            assert!(live(&mut world.hub, &id).asked.is_empty());
+        }
+
+        for (decision, allowed) in [("allow_once", true), ("deny", false)] {
+            let (_, mut hook) = ask(&mut world.hub);
+            let approval = live(&mut world.hub, &id).asked[0].shown["id"].clone();
+            let answer = json!({"session":id,"approval":approval,
+                "decision":decision,"verified":true});
+            world
+                .asks(&owner, decision, "approval.answer", answer)
+                .await;
+            assert_eq!(hook.try_recv().unwrap()["allowed"], allowed);
+        }
+
+        // Nobody answered on the phone, so Codex asks at the computer.
+        let (_, mut hook) = ask(&mut world.hub);
+        let Some(since) = Instant::now().checked_sub(approval::TIMEOUT) else {
+            return;
+        };
+        live(&mut world.hub, &id).asked[0].since = since;
+        world.hub.sweep();
+        assert_eq!(hook.try_recv().unwrap(), json!({"type":"pass"}));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -62,6 +62,21 @@ enum RemoteCommand {
     /// What Antigravity runs before it uses a tool.
     #[command(hide = true)]
     AntigravityHook,
+    /// Answer on the phone what Codex asks in a conversation that is open at
+    /// this computer, while it works on a message of the phone.
+    CodexApprovals {
+        #[arg(value_enum)]
+        set: Switch,
+    },
+    /// What Codex runs before it asks for an approval.
+    #[command(hide = true)]
+    CodexHook,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 #[derive(clap::Subcommand)]
@@ -88,6 +103,8 @@ pub(crate) fn run() -> Result<()> {
     match Cli::parse().command {
         RemoteCommand::Serve => runtime()?.block_on(hub::serve(store::directory())),
         RemoteCommand::AntigravityHook => crate::antigravity::hook(),
+        RemoteCommand::CodexHook => crate::codex_hook::run(),
+        RemoteCommand::CodexApprovals { set } => codex_approvals(matches!(set, Switch::On)),
         RemoteCommand::Pair { tenant, name } => pair(tenant, name),
         RemoteCommand::Status => status(),
         RemoteCommand::Start => start(),
@@ -271,6 +288,19 @@ pub(crate) fn exchange(question: &Value) -> Result<Option<Value>> {
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line)?;
     Ok(serde_json::from_str(&line).ok())
+}
+
+fn codex_approvals(on: bool) -> Result<()> {
+    crate::codex_hook::set(&crate::codex::root(), &crate::antigravity::own()?, on)?;
+    if on {
+        println!(
+            "Added a hook to Codex. Codex runs it only after you trust it: start `codex`, \
+             enter /hooks, and trust the one of pi-remote."
+        );
+    } else {
+        println!("Codex asks at this computer only.");
+    }
+    Ok(())
 }
 
 fn start() -> Result<()> {
