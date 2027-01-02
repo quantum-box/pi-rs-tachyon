@@ -31,6 +31,7 @@ use crate::questions::{self, Question};
 use crate::relay::{Ended, Heard, Said};
 use crate::repository;
 use crate::review::{self, Scope, Verdict};
+use crate::rules::{Command, Rules};
 use crate::session::{self, Driver, Live, NEVER_STARTED, Start, spawn};
 use crate::store::{self, Host};
 use crate::transcript::Applied;
@@ -1130,7 +1131,7 @@ impl Hub {
             return self.tell(local, json!({"type":"pass"}));
         };
         // Whatever the phone's mode is: it does not apply to that Codex.
-        live.ask_once(json!({"hook":local}), &question);
+        live.ask_once(json!({"hook":local}), &question, false);
         self.tell(local, json!({"type":"asking"}));
     }
 
@@ -2049,6 +2050,7 @@ impl Hub {
                 | "session.archive"
                 | "session.delete"
                 | "approval.answer"
+                | "rules.remove"
                 | "join.answer"
         ) || (method == "session.app" && request["params"]["action"] == "call")
         {
@@ -2188,7 +2190,7 @@ impl Hub {
                         "protocol":1,"instance":instance,"label":label,"aiReview":true,
                         "version":env!("CARGO_PKG_VERSION"),"folders":folders,
                         "model_selection":true,"mode_selection":true,
-                        "session_archive":true,"join":true,
+                        "session_archive":true,"join":true,"allow_always":true,
                         "workspace_vm":garden.is_some_and(|garden|garden.available())
                     }))
                 })
@@ -2260,6 +2262,21 @@ impl Hub {
                 self.put_away(phone, id, method, &session, params)
             }
             "approval.answer" => Some(self.decide(phone, &session, params)),
+            "rules.list" => Some(
+                Rules::load(&self.directory)
+                    .map(|rules| json!({"rules":rules.shown()}))
+                    .map_err(|error| ("failed", error.to_string())),
+            ),
+            "rules.remove" => {
+                let rule = params["rule"].as_str().unwrap_or_default();
+                let removed = Rules::load(&self.directory)
+                    .and_then(|mut rules| rules.remove(&self.directory, rule));
+                Some(match removed {
+                    Ok(true) => Ok(json!({})),
+                    Ok(false) => Err(("not_found", "this rule was already removed".into())),
+                    Err(error) => Err(("failed", error.to_string())),
+                })
+            }
             "join.answer" => self.answer_join(phone, id, params),
             "session.app" => {
                 let (live, item) = match self.live(&session) {
@@ -3438,6 +3455,7 @@ impl Hub {
         let decision = match params["decision"].as_str() {
             Some("allow_once") => Decision::AllowOnce,
             Some("allow_session") => Decision::AllowSession,
+            Some("allow_always") => Decision::AllowAlways,
             Some("deny") => Decision::Deny,
             _ => return Err(("invalid", "unknown decision".into())),
         };
@@ -3457,6 +3475,7 @@ impl Hub {
             complete: asked.complete,
             file_change: asked.file_change && confirms,
             repeats: asked.repeats && confirms,
+            lasts: asked.lasting.is_some(),
         };
         let allowed = approval::may_run(state, decision, params["verified"] == true);
         if !allowed && decision != Decision::Deny {
@@ -3468,6 +3487,14 @@ impl Hub {
             } else {
                 gone()
             });
+        }
+        // Kept before it runs: otherwise nothing is allowed.
+        if decision == Decision::AllowAlways
+            && let Some(command) = &asked.lasting
+        {
+            Rules::load(&self.directory)
+                .and_then(|mut rules| rules.add(&self.directory, command))
+                .map_err(|error| ("failed", error.to_string()))?;
         }
         let repeats = decision == Decision::AllowSession && state.repeats;
         if decision == Decision::AllowSession && state.file_change {
@@ -3486,6 +3513,13 @@ impl Hub {
             return;
         };
         let mode = live.gate(&self.directory).mode();
+        // Read each time, so that a removed rule ends at once.
+        let allowed = Command::of(&live.folder, message).is_some_and(|command| {
+            Rules::load(&self.directory).is_ok_and(|rules| rules.cover(&command))
+        });
+        if allowed {
+            return self.respond(id, dialog, true);
+        }
         if mode != Mode::Ai {
             if let Some(allowed) = live.ask(dialog.clone(), message, mode == Mode::Confirm) {
                 self.respond(id, dialog, allowed);
@@ -3547,7 +3581,7 @@ impl Hub {
                 self.respond(id, dialog, false);
             }
             Verdict::Ask => {
-                if let Some(answer) = live.ask_once(dialog.clone(), message) {
+                if let Some(answer) = live.ask_once(dialog.clone(), message, true) {
                     self.respond(id, dialog, answer);
                 }
             }
@@ -6012,6 +6046,87 @@ else:
             json!({"type":"extension_ui_response","id":"local-check","confirmed":true})
         );
         assert!(world.hub.sessions["s"].asked.is_empty());
+    }
+
+    #[test]
+    fn a_command_allowed_for_good_runs_unasked_until_the_rule_is_removed() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let _ = world.waiting_session("bash");
+        let (child, mut rx) = mpsc::unbounded_channel();
+        let live = world.hub.sessions.get_mut("s").unwrap();
+        live.settle();
+        live.driver = Driver::Child(child);
+        let gate = live.gate(&world.hub.directory);
+        let mut asks = |world: &mut World, tool: &str, args: Value| {
+            let message = json!({"toolName":tool,"args":args}).to_string();
+            world.hub.worker_event(
+                "s",
+                &json!({"type":"extension_ui_request","method":"confirm",
+                    "title":DIALOG_TITLE,"id":"d","message":message}),
+            );
+            let answer = rx.try_recv().ok().map(|answer| answer["confirmed"] == true);
+            let live = world.hub.sessions.get_mut("s").unwrap();
+            let asked = live.asked.values().next().map(|asked| asked.shown.clone());
+            live.settle();
+            (answer, asked)
+        };
+        let push = || json!({"command":"git push"});
+        for mode in [Mode::Ai, Mode::Confirm] {
+            gate.set_mode(mode).unwrap();
+            let (answer, asked) = asks(&mut world, "bash", push());
+            assert_eq!(answer, None);
+            assert_eq!(asked.unwrap()["can_allow_always"], true);
+        }
+        let (_, asked) = asks(&mut world, "write", json!({"path":"a","content":"b"}));
+        assert_eq!(asked.unwrap()["can_allow_always"], false);
+
+        let decide = |world: &mut World, tool: &str, args: Value, verified: bool| {
+            let message = json!({"toolName":tool,"args":args}).to_string();
+            let live = world.hub.sessions.get_mut("s").unwrap();
+            live.ask_once(json!("d"), &message, true);
+            let approval = live.asked.keys().next().unwrap().clone();
+            let answer = world.hub.decide(
+                &owner.key,
+                "s",
+                &json!({"approval":approval,"decision":"allow_always","verified":verified}),
+            );
+            world.hub.sessions.get_mut("s").unwrap().settle();
+            answer
+        };
+        let write = json!({"path":"a","content":"b"});
+        assert!(decide(&mut world, "write", write, true).is_err());
+        assert!(decide(&mut world, "bash", push(), false).is_err());
+        assert!(
+            Rules::load(&world.hub.directory)
+                .unwrap()
+                .shown()
+                .is_empty()
+        );
+        assert!(decide(&mut world, "bash", push(), true).is_ok());
+        // That answer went to the same worker.
+        let _ = asks(&mut world, "bash", json!({"command":"git push --force"}));
+
+        for mode in [Mode::Ai, Mode::Confirm] {
+            gate.set_mode(mode).unwrap();
+            assert_eq!(asks(&mut world, "bash", push()), (Some(true), None));
+            let (answer, asked) = asks(&mut world, "bash", json!({"command":"git push --force"}));
+            assert_eq!(answer, None);
+            assert!(asked.is_some());
+        }
+        let rules = json!(Rules::load(&world.hub.directory).unwrap().shown());
+        assert_eq!(rules[0]["command"], "git push");
+        let remove = |world: &mut World, id: &str| {
+            world.hub.request(
+                1,
+                &owner.key,
+                &json!({"id":id,"method":"rules.remove","params":{"rule":rules[0]["id"]}}),
+            );
+            world.answers(&owner, id).unwrap()
+        };
+        assert_eq!(remove(&mut world, "1")["result"], json!({}));
+        assert_eq!(remove(&mut world, "2")["error"]["code"], "not_found");
+        assert!(asks(&mut world, "bash", push()).1.is_some());
     }
 
     #[test]

@@ -203,7 +203,7 @@ person to check.
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name","new_worktree"?}],"model_selection":true,"mode_selection":true,"session_archive":true,"join":true,"workspace_vm":bool}` |
+| `hello` | `{"protocol":1}` | `{"protocol":1,"instance","label","version","aiReview":true,"folders":[{"path","name","new_worktree"?}],"model_selection":true,"mode_selection":true,"session_archive":true,"join":true,"allow_always":true,"workspace_vm":bool}` |
 | `sessions.list` | `{"archived"?:bool}` | `{"sessions":[Session]}`, newest first, at most 100; only archived ones with `archived: true`, only the others without |
 | `session.open` | `{"session","epoch"?,"after"?}` | see below |
 | `session.close` | `{"session"}` | `{}` |
@@ -218,7 +218,9 @@ person to check.
 | `session.mode` | `{"session","mode":"ai"\|"auto"\|"confirm","verified":bool}` | `{}`; `ai` and `auto` need `verified: true` |
 | `session.archive` | `{"session","archived":bool}` | `{}`; `busy` while a turn runs |
 | `session.delete` | `{"session"}` | `{}`; `busy` while a turn runs or a terminal has it open |
-| `approval.answer` | `{"session","approval","decision":"allow_once"\|"allow_session"\|"deny","verified":bool}` | `{}`; `not_found` when it was already answered |
+| `approval.answer` | `{"session","approval","decision":"allow_once"\|"allow_session"\|"allow_always"\|"deny","verified":bool}` | `{}`; `not_found` when it was already answered |
+| `rules.list` | `{}` | `{"rules":[{"id","folder","command","created_at":ms}]}`, newest first. Only with `"allow_always":true` in `hello` |
+| `rules.remove` | `{"rule"}` | `{}`; `not_found` when it was already removed |
 | `join.answer` | `{"join","decision":"allow"\|"deny","code","verified":bool}` | `{}` once the new phone is registered; `not_found` when the request is over, `failed` when the server refuses it. `allow` needs the digits that were shown and `verified: true`. Only with `"join":true` in `hello` |
 | `session.diff` | `{"session"}` | `{"diff":"<unified diff>","truncated":bool}` of the working folder |
 | `session.app` | `{"session","item","action":"open"}`, or `"call","tool_name","arguments"?,"confirmed"?`, or `"read","uri"` | see MCP Apps |
@@ -352,7 +354,7 @@ looks every 30 seconds while a phone is connected.
   `app` (`{"server"}`) when the result has a page
 - `notice`: `text`, `level` (`info`, `error`)
 
-`Approval` is `{"id","tool","title","detail","diff":text|null,"folder","complete":bool,"can_allow_session":bool,"reason":text|null,"expires_at":ms}`.
+`Approval` is `{"id","tool","title","detail","diff":text|null,"folder","complete":bool,"can_allow_session":bool,"can_allow_always":bool,"reason":text|null,"expires_at":ms}`.
 `detail` is the full command or arguments. When `complete` is false the Mac
 could not send all of it and refuses `allow_*`; only `deny` works.
 `reason` is why the agent wants it, in the agent's own words. It is not checked:
@@ -363,6 +365,12 @@ inside. `allow_session` then covers later changes of that kind and nothing else.
 It is also true for a command of Codex that asks for nothing beyond the command
 itself. `allow_session` then covers exactly the same command in the same folder,
 until the Codex process of this conversation ends.
+`can_allow_always` is true for a command that asks for nothing beyond the
+command itself. `allow_always` then covers exactly the same command in the same
+folder, in every session and after a restart, until `rules.remove`. It also
+covers it in AI review, except for what AI review blocks. The Mac keeps the
+rules in `allowed.json` beside its key, and asks when it cannot read them. A
+Codex that is open at the computer asks each time.
 
 A message that starts with a `/` command is refused with `invalid`: an
 extension's command runs its own code, which no approval covers. Paths and

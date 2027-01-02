@@ -54,6 +54,7 @@ mod repository;
 mod review;
 #[cfg(unix)]
 mod rpc;
+mod rules;
 #[cfg(unix)]
 mod service;
 #[cfg(unix)]
