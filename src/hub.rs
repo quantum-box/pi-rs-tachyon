@@ -904,7 +904,10 @@ impl Hub {
             .filter(|live| {
                 live.agent.as_ref().map(Stored::agent) == Some(Agent::Codex)
                     && matches!(live.driver, Driver::None)
-                    && (live.handing || live.handed.is_some())
+                    // Not a run that the person at the computer started since.
+                    && asked["turn_id"].is_string()
+                    && live.sent.as_ref().and_then(codex::Handed::turn).as_deref()
+                        == asked["turn_id"].as_str()
             });
         let (Some(live), Some(question)) = (live, question) else {
             return self.tell(local, json!({"type":"pass"}));
@@ -2407,14 +2410,15 @@ impl Hub {
             Ok(program) => program.to_owned(),
             Err(error) => return Some(Some(Err(("failed", error.to_string())))),
         };
-        let (folder, file) = (live.folder.clone(), live.path.clone());
-        live.handing = true;
+        let folder = live.folder.clone();
+        let sent = codex::Handed::new(&live.path);
+        live.sent = Some(sent.clone());
         let text = text.to_owned();
         let (inputs, session) = (self.inputs.clone(), session.to_owned());
         let (phone, id) = (phone.to_owned(), id.clone());
         tokio::spawn(async move {
             let result =
-                codex::hand_over(&program, &folder, &session, &file, &text, ACCEPTING).await;
+                codex::hand_over(&program, &folder, &session, &sent, &text, ACCEPTING).await;
             let _ = inputs.send(Input::HandedOver {
                 session,
                 phone,
@@ -2433,9 +2437,6 @@ impl Hub {
         result: std::result::Result<(), String>,
     ) {
         let asks_here = codex_hook::installed(&self.catalog.roots.codex);
-        if let Some(live) = self.sessions.get_mut(session) {
-            live.handing = false;
-        }
         if result.is_ok()
             && let Ok(live) = self.live(session)
         {
@@ -3873,7 +3874,7 @@ mod tests {
             let mut live = Live {
                 elsewhere: false,
                 handed: None,
-                handing: false,
+                sent: None,
                 explained: false,
                 agent: None,
                 id: "s".into(),
@@ -6592,7 +6593,7 @@ while read -r line; do
     *'"method":"thread/queue/add"'*)
       own=$(printf '%s\n' "$line" | sed 's/.*"clientUserMessageId":"\([^"]*\)".*/\1/')
       if [ -e "$here/takes" ] && [ ! -e "$here/removes" ]; then
-        for file in "$here"/codex-home/sessions/*/*/*/*; do echo '{"client_id":"'$own'"}' >> "$file"; done
+        for file in "$here"/codex-home/sessions/*/*/*/*; do echo '{"payload":{"turn_id":"t1","item":{"client_id":"'$own'"}}}' >> "$file"; done
       fi
       answer '{"queuedSubmission":{"id":"q"}}';;
     *'"method":"thread/queue/list"'*)
@@ -6844,7 +6845,7 @@ done
         let path = world.hub.catalog.roots.locate(Agent::Codex, &id).unwrap();
         let stored = Live::load_agent(Agent::Codex, &path).unwrap();
         world.hub.sessions.insert(id.clone(), stored);
-        let asked = json!({"type":"codex_ask","asked":{"session_id":id,"tool_name":"Bash",
+        let asked = json!({"type":"codex_ask","asked":{"session_id":id,"turn_id":"t1","tool_name":"Bash",
             "tool_input":{"command":"make","description":"May I?"}}});
         let ask = |hub: &mut Hub| {
             let (sender, mut hook) = mpsc::unbounded_channel();
@@ -6859,7 +6860,22 @@ done
         // The person at the computer started this run.
         assert_eq!(ask(&mut world.hub).0, "pass");
         // A process of this hub asks by itself.
-        live(&mut world.hub, &id).handed = Some(Instant::now());
+        let sent = codex::Handed::new(&path);
+        live(&mut world.hub, &id).sent = Some(sent.clone());
+        let run = |turn: &str| {
+            use std::io::Write;
+            let line = json!({"payload":{"turn_id":turn,"item":{"client_id":sent.id()}}});
+            let mut file = std::fs::File::options().append(true).open(&path).unwrap();
+            writeln!(file, "{line}").unwrap();
+        };
+        assert_eq!(ask(&mut world.hub).0, "pass");
+        run("t1");
+        let mut later = asked.clone();
+        later["asked"]["turn_id"] = json!("t2");
+        let (sender, mut hook) = mpsc::unbounded_channel();
+        world.hub.locals.insert(8, sender);
+        world.hub.local(8, &later);
+        assert_eq!(hook.try_recv().unwrap()["type"], "pass");
         let (child, _commands) = mpsc::unbounded_channel();
         live(&mut world.hub, &id).driver = Driver::Child(child);
         assert_eq!(ask(&mut world.hub).0, "pass");
